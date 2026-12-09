@@ -154,15 +154,50 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
-  const bool lowInDown =
+  const bool lowInDownPlain =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
-  ops::PreparedInput prepared =
-      lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
-  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
-             hyper.up, upPlan);
+  const uint64_t upTableBytes =
+      upPlan.input() == ops::LinearInput::Table16F
+          ? ops::tableBytes(hs.rank, upPlan.storageRows(), ops::LinearInput::Table16F)
+          : 0;
+  const uint64_t upSumsOffset = (upTableBytes + 255u) & ~uint64_t{255u};
+  const uint64_t upSumsBytes =
+      upPlan.input() == ops::LinearInput::Table16F
+          ? ops::tableSumsBytes(ops::LinearInput::Table16F, hs.rank, upPlan.storageRows())
+          : 0;
+  const bool lowInDownTable16F =
+      upPlan.input() == ops::LinearInput::Table16F &&
+      downPlan.configuration().tile == ops::LinearTile::GgufRegister &&
+      downPlan.configuration().fp32Table &&
+      downPlan.passes().empty() &&
+      downPlan.storageRows() == upPlan.storageRows() &&
+      ops::Linear::takesHyperLow(downPlan, hyper.down) &&
+      upSumsOffset + upSumsBytes <= h.branch.sizeBytes();
+  if (lowInDownTable16F) {
+    // Fuse silu(low / streams) + Table16F packing directly into hyper.down's
+    // register-tile epilogue, staging the up-projection's table and sums in
+    // h.branch (dead between addNorm and the block's output).
+    ops::LinearScratch upScratch = scratch;
+    upScratch.input = h.branch.view(0, upTableBytes);
+    upScratch.sums = h.branch.view(upSumsOffset, upSumsBytes);
+    linear.add(step.graph,
+               {.input = h.normalized, .output = upScratch.input, .residual = upScratch.sums, .scratch = scratch},
+               hyper.down, linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow));
+    linear.add(step.graph,
+               {.input = h.low,
+                .output = h.gate,
+                .scratch = upScratch,
+                .prepared = {h.low, ops::LinearInput::Table16F}},
+               hyper.up, upPlan);
+  } else {
+    linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
+               lowInDownPlain ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+    ops::PreparedInput prepared =
+        lowInDownPlain ? ops::PreparedInput{}
+                       : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+    linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+               hyper.up, upPlan);
+  }
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
                                       next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain);
 }

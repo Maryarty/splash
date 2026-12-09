@@ -17,6 +17,11 @@ struct RoutedInputPair {
   device const bfloat *second;
 };
 
+struct RoutedInputTable {
+  device const bfloat *input;
+  threadgroup const ulong *row_offsets;
+};
+
 template <uint FM>
 inline void load_inputs(RoutedInputPair pair, uint, uint k0, sgmatrix::Lane lane, thread uint2 (&v)[FM][2]) {
   static_assert(FM == 1, "the routed pair serves one row fragment");
@@ -24,18 +29,44 @@ inline void load_inputs(RoutedInputPair pair, uint, uint k0, sgmatrix::Lane lane
   v[0][0] = *reinterpret_cast<device const uint2 *>(pair.first + column);
   v[0][1] = *reinterpret_cast<device const uint2 *>(pair.second + column);
 }
+
+template <uint FM>
+inline void load_inputs(RoutedInputTable table, uint, uint k0, sgmatrix::Lane lane, thread uint2 (&v)[FM][2]) {
+  const uint column = k0 + 4 * (lane.fm >> 1) + 16 * (lane.fm & 1);
+  device const bfloat *base = table.input + column;
+#pragma unroll
+  for (uint r = 0; r < FM; ++r)
+#pragma unroll
+    for (uint e = 0; e < 2; ++e)
+      v[r][e] = *reinterpret_cast<device const uint2 *>(base + table.row_offsets[8 * r + lane.fn + e]);
+}
 }
 
 template <uint Routes>
-inline auto moe_mma_inputs(device bfloat *input, device const uchar *routes, MoeTileDescriptor tile,
-                           uint width, sgmatrix::Lane lane) {
-  if constexpr (Routes) {
-    device const uint *grouped = reinterpret_cast<device const uint *>(routes) + tile.first_row;
+inline uint moe_mma_token_row(device const uint *grouped_routes, uint grouped_row, uint routes_per_row) {
+  const uint route = grouped_routes[grouped_row];
+  if constexpr (Routes != 0) return route / Routes;
+  return route / routes_per_row;
+}
+
+template <uint Routes>
+inline RoutedInputPair moe_mma_pair(device const bfloat *input, device const uint *grouped_routes,
+                                    MoeTileDescriptor tile, uint width, sgmatrix::Lane lane, bool direct,
+                                    uint routes_per_row) {
+  if constexpr (Routes != 0) {
     const uint last = tile.rows - 1;
-    return RoutedInputPair{input + ulong(grouped[min(uint(lane.fn), last)] / Routes) * width,
-                           input + ulong(grouped[min(uint(lane.fn) + 1, last)] / Routes) * width};
+    const uint t0 = moe_mma_token_row<Routes>(grouped_routes, tile.first_row + min(uint(lane.fn), last), routes_per_row);
+    const uint t1 = moe_mma_token_row<Routes>(grouped_routes, tile.first_row + min(uint(lane.fn) + 1, last), routes_per_row);
+    return RoutedInputPair{input + ulong(t0) * width, input + ulong(t1) * width};
   } else {
-    return input + ulong(tile.first_row) * width;
+    if (direct) {
+      const uint last = tile.rows - 1;
+      const uint t0 = moe_mma_token_row<0>(grouped_routes, tile.first_row + min(uint(lane.fn), last), routes_per_row);
+      const uint t1 = moe_mma_token_row<0>(grouped_routes, tile.first_row + min(uint(lane.fn) + 1, last), routes_per_row);
+      return RoutedInputPair{input + ulong(t0) * width, input + ulong(t1) * width};
+    }
+    device const bfloat *x = input + ulong(tile.first_row) * width;
+    return RoutedInputPair{x + ulong(lane.fn) * width, x + ulong(lane.fn + 1) * width};
   }
 }
 
@@ -261,6 +292,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup half2 tl[Tables * kQuantPairTableEntries];
+  threadgroup ulong row_offsets[Rows > 8 ? Rows : 1];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -272,7 +304,10 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                                      p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
   const uint K = p.input_size, N = p.output_size;
   static_assert(!Routes || (Rows == 8 && Shared == 0), "direct input uses one routed fragment");
-  device bfloat *x = Routes ? input : input + ulong(tile.first_row) * K;
+  const bool direct = (Routes != 0) || (p.input_rows != 0);
+  // Direct passes place scratch.groupedRoutes in chunks[6] (down.plane0 of chunk 0, unused by gate/up).
+  device const uint *grouped_routes = reinterpret_cast<device const uint *>(chunks[6]);
+  device bfloat *x = direct ? input : input + ulong(tile.first_row) * K;
   const ulong out = ulong(tile.first_row) * N;
   // A split pass's MOE_MMA_SPLIT threadgroups (moe_mma_split_format): the first runs an MMA tile, and of a column
   // tile each takes its part of the 32 columns.
@@ -281,17 +316,18 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const uint origin = tile_x * kColumns, thread_index = simd_group * 32 + simd_lane;
   const bool up = simd_group == 1;
   threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
-  // A column tile reads its rows where they are: ungrouped (Routes) through the tile's grouped routes. Ungrouped
-  // tiles take the column tile only where both projections' formats run it on the grid path.
-  const auto row_input = [&](uint r) -> device const bfloat * {
-    if constexpr (Routes)
-      return input + ulong(reinterpret_cast<device const uint *>(gsw0)[tile.first_row + r] / Routes) * K;
-    else
-      return x + ulong(r) * K;
+  const auto token_row = [&](uint r) -> uint {
+    return moe_mma_token_row<Routes>(grouped_routes, tile.first_row + r, p.routes_per_row);
   };
-  const bool column = moe_column_tile(tiles, t, tile) &&
-                      (!Routes || (moe_mma_grid_column_format<Rows>(gs.format) &&
-                                   moe_mma_grid_column_format<Rows>(us.format)));
+  const bool column = moe_column_tile(tiles, t, tile);
+  // Precompute the column tile's up to two row pointers once before the K loop so direct reads incur zero
+  // per-K-step grouped_routes loads or divisions.
+  device const bfloat *col_rows[GGUF_COLUMN_ROWS];
+  if (column) {
+    col_rows[0] = direct ? input + ulong(token_row(0)) * K : x;
+    col_rows[1] = direct ? (tile.rows > 1 ? input + ulong(token_row(1)) * K : col_rows[0]) : x + K;
+  }
+  const auto row_input = [&](uint r) -> device const bfloat * { return col_rows[r]; };
   const bool gate_column = column && gs.format == FmtQ20::Id, up_column = column && us.format == FmtQ20::Id;
   const bool grid = moe_mma_grid_column_pass<Rows, 4>() && column;
   const bool gate_grid = grid && moe_mma_grid_column_format<Rows>(gs.format);
@@ -326,7 +362,13 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     moe_mma_formats<4>()(us.format, [&](auto f) {
       tables |= quant_pair_entries<decltype(f)>(tl + kQuantPairTableEntries, thread_index, GGUF_STAGED_THREADS);
     });
-  if (tables) threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Rows > 8) {
+    if (!column && tile.rows > 8 && thread_index < Rows) {
+      const uint r = min(thread_index, tile.rows - 1);
+      row_offsets[thread_index] = ulong(direct ? token_row(r) : tile.first_row + r) * K;
+    }
+  }
+  if (tables || (Rows > 8 && !column && tile.rows > 8)) threadgroup_barrier(mem_flags::mem_threadgroup);
   const MoeGgufSegment s = up ? us : gs;
   threadgroup half2 *table = tl + (Tables == 2 && up ? kQuantPairTableEntries : 0);
   threadgroup half *my = stage + simd_group * kSimdgroupStage;
@@ -356,8 +398,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     float2 acc[FN][1];
     const bool on_grid = up ? up_grid : gate_grid, on_dot = on_column || on_grid;
     if (on_column) {
-      column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, K, s.w0, s.w1, s.meta, origin + simd_lane, 0, K / 32,
-                                               table, sums);
+      column_dot_rows<FmtQ20, GGUF_COLUMN_ROWS>(row_input, tile.rows, K, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+                                                K / 32, table, sums);
     } else if (on_grid) {
       moe_mma_grid_column<Rows, 4>(s.format, [&](auto f) {
         moe_mma_column_dot<decltype(f)>(row_input, tile.rows, K, s.w0, s.w1, s.meta, origin + simd_lane, 0, K / 32,
@@ -365,8 +407,9 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
       });
     } else {
       zero(acc);
+      const RoutedInputPair pair = moe_mma_pair<Routes>(input, grouped_routes, tile, K, l, direct, p.routes_per_row);
       moe_mma_formats<4>()(s.format, [&](auto f) {
-        accumulate<decltype(f), 1>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+        accumulate<decltype(f), 1>(pair, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
       });
     }
     if (!up) {
@@ -387,14 +430,21 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     return;
   }
   // Both simdgroups run the MMAs of the tile's live rows, which the tile gives them alike.
-  const auto inputs = moe_mma_inputs<Routes>(input, gsw0, tile, K, l);
   moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
     constexpr uint FM = decltype(fragments)::value;
     float2 acc[FN][FM];
     zero(acc);
-    moe_mma_formats<4>()(s.format, [&](auto f) {
-      accumulate<decltype(f), FM>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
-    });
+    if constexpr (FM == 1) {
+      const RoutedInputPair pair = moe_mma_pair<Routes>(input, grouped_routes, tile, K, l, direct, p.routes_per_row);
+      moe_mma_formats<4>()(s.format, [&](auto f) {
+        accumulate<decltype(f), 1>(pair, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+      });
+    } else {
+      const RoutedInputTable rt{input, row_offsets};
+      moe_mma_formats<4>()(s.format, [&](auto f) {
+        accumulate<decltype(f), FM>(rt, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+      });
+    }
     if (!up) elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * scale); });
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (up) {

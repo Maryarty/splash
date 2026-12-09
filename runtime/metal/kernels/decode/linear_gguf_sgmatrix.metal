@@ -387,13 +387,14 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out; F32 widens the
 // operands for Apple7/8.
-template <class F, uint L, GgufEpilogue Ep, bool F32 = false, class Out>
+template <class F, uint L, GgufEpilogue Ep, bool F32 = false, bool OutTable16F = false, class Out = bfloat,
+          class Aux = const bfloat>
 inline void decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device Out *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
-                   device const bfloat *aux, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
+                   device Aux *aux, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+                   threadgroup uint *arrival, threadgroup float *tg_s16 = nullptr) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
@@ -623,17 +624,79 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         });
     split_release(counter, tid);
   }
+  if constexpr (OutTable16F) {
+    // Fused HyperLow -> Table16F epilogue: this threadgroup holds one 64-column span
+    // for all L * 8 rows, with simdgroup sg owning 16 consecutive columns (sg * 16 + nf * 8 + fm).
+    const uint span = (p.out_offset + tg.x * GGUF_TILE_COLUMNS) / GGUF_TABLE16_SPAN_INPUTS;
+    const uint width = p.out_stride;
+    const ulong outTileSums = table16_sums_per_tile(width);
+    const ulong sums32Off = table16_sums32_offset(width);
 #pragma unroll
-  for (uint r = 0; r < L; ++r)
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      const uint column = p.out_offset + base + nf * 8 + fm;
+    for (uint r = 0; r < L; ++r) {
+      device half *tile_h = reinterpret_cast<device half *>(out + ulong(r) * width * GGUF_TABLE16_ROWS);
+      device float *tile_s = aux + ulong(r) * outTileSums;
+      float s16[2];
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
-        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        const uint row = fn + i;
+        float v[2];
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          const bfloat bv =
+              bfloat(splash_silu(float(bfloat(acc[r][nf][i])) / float(HYPER_CONNECTION_MAXIMUM_STREAMS)));
+          const float fv = float(bv);
+          v[nf] = fv;
+          const uint local_col = sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm;
+          const uint2 kl = klogical(local_col);
+          const float scale = (kl.x & 1u) ? 0.0625f : 1.0f;
+          tile_h[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(kl.x, kl.y, row)] =
+              half(clamp(fv * scale, -65504.0f, 65504.0f));
+        }
+        // Reduce 8 lanes (fm = 0..7) in the exact binary tree order of write_input_sums:
+        // fm bit 0 = lane[1] (^2), fm bit 1 = lane[2] (^4), fm bit 2 = lane[4] (^16).
+        float s0 = v[0], s1 = v[1];
+        s0 += simd_shuffle_xor(s0, 2u);
+        s0 += simd_shuffle_xor(s0, 4u);
+        s0 += simd_shuffle_xor(s0, 16u);
+        s1 += simd_shuffle_xor(s1, 2u);
+        s1 += simd_shuffle_xor(s1, 4u);
+        s1 += simd_shuffle_xor(s1, 16u);
+        s16[i] = s0 + s1;
       }
+      if (fm == 0) {
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+          const uint row = fn + i;
+          tile_s[(span * (GGUF_TABLE16_SPAN_SEEDS / GGUF_TABLE16_ROWS) + sg) * GGUF_TABLE16_ROWS + row] =
+              -float(kZeroPointOffset) * s16[i];
+          tg_s16[sg * GGUF_TABLE16_ROWS + row] = s16[i];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg < 2 && fm == 0) {
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+          const uint row = fn + i;
+          tile_s[sums32Off + (span * (GGUF_TABLE16_SPAN_SUMS / GGUF_TABLE16_ROWS) + sg) * GGUF_TABLE16_ROWS + row] =
+              tg_s16[(2 * sg) * GGUF_TABLE16_ROWS + row] + tg_s16[(2 * sg + 1) * GGUF_TABLE16_ROWS + row];
+        }
+      }
+      if (r + 1 < L) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    return;
+  } else {
+#pragma unroll
+    for (uint r = 0; r < L; ++r)
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) {
+        const uint column = p.out_offset + base + nf * 8 + fm;
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+          const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
+          out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        }
+      }
+  }
 }
 
 // Gate and up in one pass: grid {columns / 32, splits}, each simdgroup's fragment nf=0 is 8 gate columns,
@@ -971,12 +1034,31 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
     gguf_sg::decode_fragment_paired<F, L, true, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials,     \
                                                         counters, p, tg, tid, sg, lane, lut, coefs, &arrival);  \
   }
+#define GGUF_SGF_HYPER_LOW_TABLE_KERNEL(Name, F, L)                                                             \
+  kernel void Name(device const half *table [[buffer(0)]], device const float *sums [[buffer(1)]],              \
+                   device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                              \
+                   device uchar *meta [[buffer(4)]], device float *out_table [[buffer(5)]],                     \
+                   device coherent(device) float *partials [[buffer(6)]],                                       \
+                   device atomic_uint *counters [[buffer(7)]], device float *out_sums [[buffer(8)]],            \
+                   constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
+                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                   \
+    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
+    threadgroup uint arrival;                                                                                   \
+    threadgroup float tg_s16[4 * GGUF_TABLE16_ROWS];                                                            \
+    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
+    gguf_sg::decode<F, L, EpHyperLow, true, true>(table, sums, w0, w1, meta, out_table, partials, counters,     \
+                                                  out_sums, p, tg, tid, sg, lane, lut, coefs, &arrival,         \
+                                                  tg_s16);                                                      \
+  }
 #define GGUF_SGF_EPILOGUES(F, f, L)                                                                             \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a, F, L, EpNone, bfloat)                                         \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a_f32, F, L, EpNone, float)                                      \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_r, F, L, EpResidual, bfloat)                                     \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, EpUpWithGate, bfloat)                                   \
-  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_l, F, L, EpHyperLow, bfloat)
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_l, F, L, EpHyperLow, bfloat)                                     \
+  GGUF_SGF_HYPER_LOW_TABLE_KERNEL(gguf_decode_sgf_##f##_l##L##_lt, F, L)
 #define GGUF_SGF_LANES(F, f)                                                                                    \
   GGUF_SGF_EPILOGUES(F, f, 1) GGUF_SGF_EPILOGUES(F, f, 2) GGUF_SGF_EPILOGUES(F, f, 3) GGUF_SGF_EPILOGUES(F, f, 4) \
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2) \
@@ -986,6 +1068,7 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 #undef GGUF_SGF_FORMAT
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES
+#undef GGUF_SGF_HYPER_LOW_TABLE_KERNEL
 #undef GGUF_SGF_GATE_UP_KERNEL
 #undef GGUF_SGF_KERNEL
 

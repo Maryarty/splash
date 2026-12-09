@@ -659,6 +659,19 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
               {u.outputSize / 32, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     return;
   }
+  if (w.epilogue == LinearEpilogue::HyperLow && mma() && static_cast<bool>(b.residual)) {
+    // Fused HyperLow -> Table16F epilogue: b.output holds the destination Table16F
+    // table and b.residual holds its fp32 sums (non-overlapping with b.scratch).
+    requireTableScratch({.input = b.output, .sums = b.residual}, LinearInput::Table16F, n, w.rows);
+    for (const QuantizedSegment &s : segments) {
+      graph.add(prefix + s.name() + suffix + "_lt",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, partials, counters,
+                 b.residual},
+                GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
+                {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    }
+    return;
+  }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     graph.add(kernelInstance(prefix + s.name() + suffix + "_" + epilogue, plan.destination()),

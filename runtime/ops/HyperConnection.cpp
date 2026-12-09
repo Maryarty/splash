@@ -113,16 +113,22 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(gate, bfloat16Bytes(rows, shape.width()), "hyper-connection gate");
   requireBytes(mixed, bfloat16Bytes(rows, shape.hidden), "hyper-connection mix");
   if (layout == LinearInput::Plain) {
-    graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
-              hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    if (shape.hidden % 4 == 0) {
+      graph.add("hyper_connection_mix_vec4", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden / 4), 1}, {kThreads, 1, 1});
+    } else {
+      graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    }
     return {};
   }
-  // Each threadgroup writes whole spans of its 256 values.
+  // Each threadgroup writes whole spans of its 256 values (4 simdgroups of 32
+  // lanes, each lane handling 2 adjacent values).
   if (shape.hidden % kThreads) throw std::invalid_argument("a mix table takes whole threadgroups of values");
   requireTableScratch(scratch, layout, shape.hidden, rows);
   graph.add(std::string("hyper_connection_mix") + tableSuffix(layout),
             {std::move(normalized), std::move(gate), mixed, scratch.input, scratch.sums}, hyperParams(shape, rows),
-            {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+            {rows, groups(shape.hidden), 1}, {kThreads / 2, 1, 1});
   return {std::move(mixed), layout};
 }
 

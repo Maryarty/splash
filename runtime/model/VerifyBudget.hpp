@@ -39,11 +39,11 @@ public:
     return false;
   }
   static constexpr uint32_t kLabels = 4096;
-  // The prior's precision on the slope and on each intercept: moderate enough
-  // to prevent overfitting on a handful of labels while converging rapidly on
-  // Apple7 / Qwen4 (especially at deep positions 3..6 with sparser labels).
-  static constexpr double kSlopePrecision = 16.0;
-  static constexpr double kInterceptPrecision = 1.5;
+  // The prior's precision on the slope and on each intercept: low enough to
+  // adapt within 2-4 warmup cycles across English and Russian while still
+  // regularizing sparse deep-position labels on Apple7 / Qwen4.
+  static constexpr double kSlopePrecision = 12.0;
+  static constexpr double kInterceptPrecision = 1.2;
   [[nodiscard]] static constexpr double priorPrecision(uint32_t parameter) noexcept {
     return parameter ? kInterceptPrecision : kSlopePrecision;
   }
@@ -53,12 +53,11 @@ public:
     std::array<float, kPositions> intercepts{};
     bool operator==(const Acceptance &) const = default;
   };
-  // Calibrated optimistic prior for causal DFlash2 drafts (Qwen4-35B-A3B on
-  // Apple7, where verifying 8-16 rows is cheap relative to under-drafting):
-  // avoids the censoring trap of pessimistic Qwen3.6 intercepts (-0.75..-0.85)
-  // so deep positions are verified and observed immediately, then converges
-  // quickly via online Newton refits (cycles 2, 4, 8, 16, 32, 64...).
-  static constexpr Acceptance kPrior{0.85F, {0.15F, 0.0F, -0.15F, -0.20F, -0.25F, -0.25F, -0.20F}};
+  // Balanced prior for causal DFlash2 drafts (Qwen4-35B-A3B on Apple7):
+  // preserves the optimistic near-position prior for English code/tools while
+  // moderating deep intercepts (positions 3..6) so lower-acceptance Russian
+  // prompts avoid over-verifying before online Newton refits (2, 4, 8, 16, 32, 64...).
+  static constexpr Acceptance kPrior{0.82F, {0.10F, -0.05F, -0.28F, -0.38F, -0.42F, -0.45F, -0.32F}};
 
   // A label: a draft row at proposal position `position` (its depth less
   // one), whose draft probability had logit `feature`, under a parent its

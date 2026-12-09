@@ -138,8 +138,34 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
 // its input rows in place through the grouped routes (MoeGgufGateUpParams),
 // then down to expertOutput (moe_expert_gguf_m<rows>_down), each times its
 // experts' scales (BlockMoeWeights::expertScales).
+// Whether an Apple7/8 MMA gate/up pass reads buffers.input directly via
+// grouped_routes (placed in chunks[6], down.plane0 of chunk 0 which gate/up
+// never reads), skipping moe_gather_rows for both routed and shared experts.
+// Excluded only when Q2_0 is present so Q2_0's column_dot_pair path stays intact.
+bool useDirectMma(const MoePlan &plan, const BlockMoeWeights &weights) {
+  if (plan.configuration().ggufTile != MoeGgufTile::Mma || plan.configuration().gateUpPartitions != 1)
+    return false;
+  const MoeShape shape = plan.shape();
+  if (weights.gate.routed.formatId == GGUF_FMT_Q20 || weights.up.routed.formatId == GGUF_FMT_Q20)
+    return false;
+  if (shape.sharedSlices &&
+      (weights.gate.shared.formatId == GGUF_FMT_Q20 || weights.up.shared.formatId == GGUF_FMT_Q20))
+    return false;
+  return true;
+}
+
+bool useRouted8Mma(const MoePlan &plan, const BlockMoeWeights &weights) {
+  const MoeShape shape = plan.shape();
+  const uint32_t gateFmt = weights.gate.routed.formatId;
+  return useDirectMma(plan, weights) && plan.tileRows() == 8 &&
+         shape.gateSoftcap == 4 && shape.upSoftcap == 25 && !shape.sharedSlices &&
+         shape.routesPerToken() == 8 && gateFmt == weights.up.routed.formatId &&
+         moe_mma_column_format(gateFmt, 8);
+}
+
 void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range, bool direct = false) {
+                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range,
+                bool direct = false, bool routed8 = false) {
   const MoeScratch &scratch = buffers.scratch;
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
@@ -177,18 +203,24 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::string activation(compiledRouting(shape).activationSuffix);
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-      direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+      gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
       up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
   // Only staged kernels bind grouped routes in a separate slot.
   if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
+  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (routed8 ? "_routed8" : ""),
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
-                                plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
+                                (direct || plan.narrow()) ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
   graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
-  graph.addresses(weights.chunks.planes());
+  if (direct) {
+    auto addresses = std::make_shared<std::vector<metal::MetalBuffer>>(*weights.chunks.planes());
+    (*addresses)[6] = scratch.groupedRoutes;
+    graph.addresses(std::move(addresses));
+  } else {
+    graph.addresses(weights.chunks.planes());
+  }
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
@@ -372,9 +404,11 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                       const BlockMoeWeights &weights, const MoePlan &plan) {
   if (!weights.stream) throw std::invalid_argument("a resident MoE block's experts run after its routing alone");
-  addGather(graph, buffers, plan);
+  const bool direct = useDirectMma(plan, weights);
+  const bool routed8 = useRouted8Mma(plan, weights);
+  if (!direct) addGather(graph, buffers, plan);
   addExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, groupParams(plan, weights),
-             MOE_TILES_RESIDENT);
+             MOE_TILES_RESIDENT, direct, routed8);
 }
 
 // A streamed block's passes over the experts its load brought, on the load
@@ -384,20 +418,15 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                     const BlockMoeWeights &weights, const MoePlan &plan,
                     const MoeCombineConvolution *convolution) {
   const MoeGroupParams group = groupParams(plan, weights);
+  const bool direct = useDirectMma(plan, weights);
+  const bool routed8 = useRouted8Mma(plan, weights);
   if (weights.stream) {
-    addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
+    addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED, direct, routed8);
   } else if (plan.configuration().int8Passes) {
     addInt8Experts(graph, buffers, weights, plan);
   } else {
-    const MoeShape shape = plan.shape();
-    const uint32_t gateFmt = weights.gate.routed.formatId;
-    const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
-                        plan.configuration().gateUpPartitions == 1 &&
-                        shape.gateSoftcap == 4 && shape.upSoftcap == 25 && !shape.sharedSlices &&
-                        shape.routesPerToken() == 8 && gateFmt == weights.up.routed.formatId &&
-                        gateFmt != GGUF_FMT_Q20 && moe_mma_column_format(gateFmt, 8);
     if (!direct) addGather(graph, buffers, plan);
-    addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
+    addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct, routed8);
   }
   addCombine(graph, buffers, plan, convolution);
 }

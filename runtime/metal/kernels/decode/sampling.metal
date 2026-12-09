@@ -1040,35 +1040,23 @@ kernel void decode_sample_penalize(
     device const SplashTreeRow *tree [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
     constant SamplingPenaltyParams &params [[buffer(5)]],
-    uint2 position [[thread_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
-    uint2 threads [[threads_per_threadgroup]]) {
+    uint2 position [[thread_position_in_grid]]) {
   const uint token = position.x;
   const uint entry = position.y;
-  if (entry >= params.entries)
+  if (token >= params.vocabulary || entry >= params.entries)
     return;
   const SplashLaneRows lane = lane_rows[params.lane[entry]];
   const uint rows = lane.rows;
-  threadgroup uint cached_inputs[SPLASH_TARGET_VERIFY_ROWS];
-  threadgroup uint cached_ancestors[SPLASH_TARGET_VERIFY_ROWS];
-  for (uint r = thread_index; r < rows; r += threads.x) {
-    if (r > 0)
-      cached_inputs[r] = input_tokens[lane.first + r];
-    cached_ancestors[r] = tree[lane.first + r].ancestors;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (token >= params.vocabulary)
-    return;
   uint drafted = 0;
   for (uint row = 1; row < rows; ++row)
-    drafted |= uint(cached_inputs[row] == token) << row;
+    drafted |= uint(input_tokens[lane.first + row] == token) << row;
   const uint word =
       words[ulong(params.table_row[entry]) * params.vocabulary + token];
   if (!word && !drafted)
     return;
   device float *column = logits + ulong(lane.first) * params.vocabulary + token;
   for (uint row = 0; row < rows; ++row) {
-    const uint path = cached_ancestors[row];
+    const uint path = tree[lane.first + row].ancestors;
     const uint count = (word & SPLASH_PENALTY_COUNT_MASK) + popcount(drafted & path & ~1u);
     if (!count && !(word & SPLASH_PENALTY_PROMPT_BIT))
       continue;

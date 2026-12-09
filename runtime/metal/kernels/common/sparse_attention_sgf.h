@@ -195,13 +195,14 @@ __attribute__((always_inline)) inline void sparse_tile(
         }
       }
 
+    constexpr float kScoreScaleLog2E = 0.0625f * 1.4426950408889634f;
     float2 local_max(-INFINITY);
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
       float2 score = scores[s];
       if constexpr (Quantized)
         score *= key_scale[s];
-      score *= 0.0625f;
+      score *= kScoreScaleLog2E;
       scores[s] = float2(allowed[s].x ? score.x : -INFINITY, allowed[s].y ? score.y : -INFINITY);
       local_max = max(local_max, scores[s]);
     }
@@ -213,15 +214,15 @@ __attribute__((always_inline)) inline void sparse_tile(
     float2 local_sum(0.0f);
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
-      probability[s] = float2(allowed[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
-                              allowed[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+      probability[s] = float2(allowed[s].x ? fast::exp2(scores[s].x - next_max.x) : 0.0f,
+                              allowed[s].y ? fast::exp2(scores[s].y - next_max.y) : 0.0f);
       local_sum += probability[s];
     }
     local_sum += simd_shuffle_xor(local_sum, 2);
     local_sum += simd_shuffle_xor(local_sum, 4);
     local_sum += simd_shuffle_xor(local_sum, 16);
-    const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp(row_max.x - next_max.x),
-                       next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp(row_max.y - next_max.y));
+    const float2 scale(next_max.x == -INFINITY || next_max.x == row_max.x ? 1.0f : fast::exp2(row_max.x - next_max.x),
+                       next_max.y == -INFINITY || next_max.y == row_max.y ? 1.0f : fast::exp2(row_max.y - next_max.y));
     row_sum = row_sum * scale + local_sum;
     row_max = next_max;
     if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
@@ -266,10 +267,11 @@ __attribute__((always_inline)) inline void sparse_tile(
     target[(row + 1) * D + 8 * d + fm] = output[d].y;
   }
   if (fm == 0) {
+    constexpr float kLn2 = 0.6931471805599453f;
     device float *stat = statistics + (slot * M + row) * 2;
-    stat[0] = row_max.x;
+    stat[0] = row_max.x * kLn2;
     stat[1] = row_sum.x;
-    stat[2] = row_max.y;
+    stat[2] = row_max.y * kLn2;
     stat[3] = row_sum.y;
   }
 }

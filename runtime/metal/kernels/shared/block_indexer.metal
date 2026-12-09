@@ -366,8 +366,9 @@ inline float indexer_widen(threadgroup const bfloat *value) {
 
 // Apple7/8 (M1/M2) register product of indexer_tile_products, which never
 // runs MPP tensor ops there: the product on 8x8 simdgroup matrices. These
-// GPUs have no bfloat arithmetic, so the bf16 heads and keys widen to exact
-// fp32: every product is exact and only the summation order differs.
+// GPUs have no bfloat arithmetic, so the bf16 heads and keys widen to fp32,
+// clamp to FP16 range, and multiply with half8x8 x half8x8 -> float8x8 MMA
+// (2x throughput over fp32 MMA on Apple7/8).
 // Simdgroup g takes the 8 head rows 8 (g / 2) on and the 16 blocks 16 (g % 2)
 // on, two 8x8 output tiles.
 inline void indexer_tile_products_sgf(threadgroup IndexerScoreTile &tile, uint sg, uint lane) {
@@ -384,9 +385,14 @@ inline void indexer_tile_products_sgf(threadgroup IndexerScoreTile &tile, uint s
   threadgroup const bfloat *b1 = b0 + 8 * D;
   float2 c0(0.0f), c1(0.0f);
   for (uint d0 = 0; d0 < D; d0 += 8) {
-    const float2 a_pair(indexer_widen(a + d0), indexer_widen(a + d0 + 1));
-    sgmatrix::mma_acc<float>(c0, a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
-    sgmatrix::mma_acc<float>(c1, a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
+    const half2 a_pair =
+        half2(clamp(float2(indexer_widen(a + d0), indexer_widen(a + d0 + 1)), -65504.0f, 65504.0f));
+    const half2 b0_pair =
+        half2(clamp(float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)), -65504.0f, 65504.0f));
+    const half2 b1_pair =
+        half2(clamp(float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)), -65504.0f, 65504.0f));
+    sgmatrix::mma_acc<half>(c0, a_pair, b0_pair);
+    sgmatrix::mma_acc<half>(c1, a_pair, b1_pair);
   }
   threadgroup float *row = tile.products + (m0 + l.fm) * N + n0 + l.fn;
   row[0] = c0.x;

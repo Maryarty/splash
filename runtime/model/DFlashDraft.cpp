@@ -326,16 +326,8 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
     const auto holds = [&](uint32_t token) {
       return token < compactHolds_.size() && compactHolds_[token] != 0;
     };
-    bool allInCompact = true;
-    for (size_t lane = 0; lane < anchorSpan.size(); ++lane) {
-      const std::span<const uint32_t> read = tokens[lane];
-      if (!holds(anchorSpan[lane]) ||
-          !std::ranges::all_of(read.last(std::min<size_t>(read.size(), kVocabularyWindow - 1)), holds)) {
-        allInCompact = false;
-        break;
-      }
-    }
-    return {cacheLengths, lanes, {}, allInCompact};
+    const bool allAnchorsInCompact = std::ranges::all_of(anchorSpan, holds);
+    return {cacheLengths, lanes, {}, allAnchorsInCompact};
   }
   return {cacheLengths, lanes, vocabulary(subset_, tokens, anchorSpan), false};
 }

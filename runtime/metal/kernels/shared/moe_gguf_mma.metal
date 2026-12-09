@@ -24,61 +24,6 @@ inline void load_inputs(RoutedInputPair pair, uint, uint k0, sgmatrix::Lane lane
   v[0][0] = *reinterpret_cast<device const uint2 *>(pair.first + column);
   v[0][1] = *reinterpret_cast<device const uint2 *>(pair.second + column);
 }
-
-// Double-buffered per-simdgroup stage size (ping-pong [2][kSimdgroupStage]) and Apple7 TG memory cap.
-constant constexpr uint kDoubleSimdgroupStage = 2 * kSimdgroupStage;
-constant constexpr uint kApple7MaxTgBytes = 32768u;
-
-// Double-buffered K-loop accumulation for Apple7/8 MoE tiles: ping-pong [2][kSimdgroupStage] threadgroup buffers
-// eliminate the second simdgroup_barrier per K-step (from 2 to 1), while prefetching both next-step weights (`packed`)
-// and quantization metadata (`hdr`) before the barrier so their memory latency overlaps with the FP16 MMA (`mma_group`).
-template <class F, uint FM, class Input>
-inline void accumulate_double_buffered(Input x, device uchar *w0, device uchar *w1, device uchar *meta,
-                                       uint input_size, uint origin, threadgroup half *stage, threadgroup half2 *tl,
-                                       uint lane, uint step_begin, uint step_end, thread float2 (&acc)[FN][FM]) {
-  if (step_begin >= step_end) return;
-  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = origin / QUANT_TILE_ROWS, plane_row = origin % QUANT_TILE_ROWS + lane;
-  device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0 +
-                     ulong(step_begin) * QUANT_TILE_ROWS * F::P0;
-  device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1 +
-                     ulong(step_begin) * QUANT_TILE_ROWS * F::P1;
-  uint unit = step_begin / F::MetaGroups;
-  device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes +
-                     ulong(unit) * QUANT_TILE_ROWS * F::MetaBytes;
-  typename F::Payload packed = F::load(c0, c1);
-  typename F::Meta hdr = F::loadMeta(cm);
-  uint ping = 0;
-  for (uint step = step_begin; step < step_end; ++step) {
-    threadgroup half *buf = stage + ping * kSimdgroupStage;
-    ping ^= 1u;
-    stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, buf + lane * kStride);
-    uint2 v[FM][2];
-    load_inputs<FM>(x, input_size, step * kStep, l, v);
-    if (step + 1 < step_end) {
-      c0 += ulong(QUANT_TILE_ROWS) * F::P0;
-      c1 += ulong(QUANT_TILE_ROWS) * F::P1;
-      packed = F::load(c0, c1);
-      if constexpr (F::MetaGroups == 1) {
-        cm += ulong(QUANT_TILE_ROWS) * F::MetaBytes;
-        hdr = F::loadMeta(cm);
-      } else {
-        const uint next_u = (step + 1) / F::MetaGroups;
-        if (next_u != unit) {
-          unit = next_u;
-          cm += ulong(QUANT_TILE_ROWS) * F::MetaBytes;
-          hdr = F::loadMeta(cm);
-        }
-      }
-    }
-    // Single barrier per K-step: the alternate buffer's last readers passed the previous iteration's barrier.
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    mma_group<FM>(v, [&](uint i, uint j) {
-      return *reinterpret_cast<threadgroup const half2 *>(buf + (8 * i + l.fm) * kStride + 8 * j + l.fn);
-    }, acc);
-  }
-}
 }
 
 template <uint Routes>
@@ -210,10 +155,8 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
                                      uint2 group [[threadgroup_position_in_grid]],
                                      uint simd_lane [[thread_index_in_simdgroup]],
                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[2 * GGUF_TILE_COLUMNS * kStride];
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup half2 tl[kQuantPairTableEntries];
-  static_assert(sizeof(stage) + sizeof(tl) <= kApple7MaxTgBytes,
-                "Apple7 32 KiB threadgroup memory limit exceeded");
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -262,9 +205,8 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     moe_mma_formats<2>()(s.format, [&](auto f) {
       typedef decltype(f) F;
       quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-      accumulate_double_buffered<F, FM>(x, s.w0, s.w1, s.meta, p.input_size, origin,
-                                        stage + simd_group * kDoubleSimdgroupStage, tl, simd_lane, 0,
-                                        p.input_size / kStep, acc);
+      accumulate<F, FM>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl,
+                        simd_lane, 0, p.input_size / kStep, acc);
     });
     // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
     // across accumulate.
@@ -317,10 +259,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint simd_lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[2 * GGUF_TILE_COLUMNS * kStride];
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup half2 tl[Tables * kQuantPairTableEntries];
-  static_assert(sizeof(stage) + sizeof(tl) <= kApple7MaxTgBytes,
-                "Apple7 32 KiB threadgroup memory limit exceeded");
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -389,7 +329,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   if (tables) threadgroup_barrier(mem_flags::mem_threadgroup);
   const MoeGgufSegment s = up ? us : gs;
   threadgroup half2 *table = tl + (Tables == 2 && up ? kQuantPairTableEntries : 0);
-  threadgroup half *my = stage + simd_group * kDoubleSimdgroupStage;
+  threadgroup half *my = stage + simd_group * kSimdgroupStage;
   const sgmatrix::Lane l = sgmatrix::lane_map(simd_lane);
   static_assert(Rows * kColumns * sizeof(bfloat) <= kSimdgroupStage * sizeof(half), "the gate fits a stage");
   if (split && column) {
@@ -426,8 +366,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     } else {
       zero(acc);
       moe_mma_formats<4>()(s.format, [&](auto f) {
-        accumulate_double_buffered<decltype(f), 1>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0,
-                                                   K / kStep, acc);
+        accumulate<decltype(f), 1>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
       });
     }
     if (!up) {
@@ -454,8 +393,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     float2 acc[FN][FM];
     zero(acc);
     moe_mma_formats<4>()(s.format, [&](auto f) {
-      accumulate_double_buffered<decltype(f), FM>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0,
-                                                  K / kStep, acc);
+      accumulate<decltype(f), FM>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
     });
     if (!up) elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * scale); });
     threadgroup_barrier(mem_flags::mem_threadgroup);

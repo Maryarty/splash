@@ -317,7 +317,6 @@ inline void gdn_decode_scan(device const State *state_in,
                             uint lane, uint simd_group) {
   constexpr uint Batches = HeadDim / kDecodeSimdgroups;
   static_assert(Batches % RowsInFlight == 0, "rows in flight tile the head");
-  static_assert(HeadDim % 4 == 0, "state rows are 4-element aligned");
   const auto base = [&](uint batch, uint r) {
     const uint value_dim = (batch + r) * kDecodeSimdgroups + simd_group;
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
@@ -325,13 +324,9 @@ inline void gdn_decode_scan(device const State *state_in,
   threadgroup const float *transformed =
       reinterpret_cast<threadgroup const float *>(shared.queries);
   float state[RowsInFlight][4];
-  for (uint r = 0; r < RowsInFlight; ++r) {
-    const float4 loaded = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + base(0, r)));
-    state[r][0] = loaded.x;
-    state[r][1] = loaded.y;
-    state[r][2] = loaded.z;
-    state[r][3] = loaded.w;
-  }
+  for (uint r = 0; r < RowsInFlight; ++r)
+    for (uint i = 0; i < 4; ++i)
+      state[r][i] = float(state_in[base(0, r) + i]);
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
@@ -339,18 +334,13 @@ inline void gdn_decode_scan(device const State *state_in,
     gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending, pending, value_dim, lane);
     float upcoming[RowsInFlight][4] = {};
     if (batch + RowsInFlight < Batches) {
-      for (uint r = 0; r < RowsInFlight; ++r) {
-        const float4 loaded = float4(
-            *reinterpret_cast<device const vec<State, 4> *>(state_in + base(batch + RowsInFlight, r)));
-        upcoming[r][0] = loaded.x;
-        upcoming[r][1] = loaded.y;
-        upcoming[r][2] = loaded.z;
-        upcoming[r][3] = loaded.w;
-      }
+      for (uint r = 0; r < RowsInFlight; ++r)
+        for (uint i = 0; i < 4; ++i)
+          upcoming[r][i] = float(state_in[base(batch + RowsInFlight, r) + i]);
     }
     for (uint r = 0; r < RowsInFlight; ++r)
-      *reinterpret_cast<device vec<State, 4> *>(state_out + base(batch, r)) =
-          vec<State, 4>(float4(state[r][0], state[r][1], state[r][2], state[r][3]));
+      for (uint i = 0; i < 4; ++i)
+        state_out[base(batch, r) + i] = State(state[r][i]);
     // A tree lane's value of each of the batch's state rows, which the path
     // term of every row reads: the 16-row kernel reads it once a batch, which
     // the compiler leaves in the rows' loop beside the stores of their
@@ -688,7 +678,6 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                                                        ulong(layer) * params.codes_layer_bytes);
   device bfloat *scales =
       reinterpret_cast<device bfloat *>(codes + state_codec_scales_offset(ValueHeads * HeadDim, HeadDim));
-  static_assert(HeadDim % 4 == 0, "state rows are 4-element aligned");
   const auto base = [&](uint value_dim) {
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
   };
@@ -697,11 +686,8 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
     float values[RowsInFlight][4];
     for (uint r = 0; r < RowsInFlight; ++r) {
       value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
-      const float4 loaded = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + base(value_dim[r])));
-      values[r][0] = loaded.x;
-      values[r][1] = loaded.y;
-      values[r][2] = loaded.z;
-      values[r][3] = loaded.w;
+      for (uint i = 0; i < 4; ++i)
+        values[r][i] = float(state_in[base(value_dim[r]) + i]);
     }
     gdn_fold_rows<HeadDim, SPLASH_TARGET_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
     for (uint r = 0; r < RowsInFlight; ++r)

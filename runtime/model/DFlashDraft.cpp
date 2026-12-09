@@ -2,10 +2,15 @@
 #include "Checked.hpp"
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/QuantFormat.h"
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -48,6 +53,124 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
   if (subset == ops::DraftVocabulary{}) return head;
   const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
   return head.rows(backend, {rows[0], rows[1]});
+}
+
+// Loads a binary little-endian uint32_t token ID list, validates every ID is
+// below `vocabularySize`, sorts ascending, and deduplicates.
+std::vector<uint32_t> loadCompactVocabIds(const char *path, uint32_t vocabularySize) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in)
+    throw std::runtime_error(std::string("failed to open SPLASH_DRAFT_VOCAB file: ") + path);
+  const std::streamoff size = in.tellg();
+  if (size <= 0 || (size % static_cast<std::streamoff>(sizeof(uint32_t))) != 0)
+    throw std::runtime_error(std::string("SPLASH_DRAFT_VOCAB file size must be a positive multiple of 4: ") + path);
+  const size_t count = static_cast<size_t>(size) / sizeof(uint32_t);
+  std::vector<uint32_t> ids(count);
+  in.seekg(0, std::ios::beg);
+  in.read(reinterpret_cast<char *>(ids.data()), static_cast<std::streamsize>(size));
+  if (!in)
+    throw std::runtime_error(std::string("failed to read SPLASH_DRAFT_VOCAB file: ") + path);
+  for (const uint32_t id : ids) {
+    if (id >= vocabularySize)
+      throw std::invalid_argument("SPLASH_DRAFT_VOCAB token id " + std::to_string(id) +
+                                  " is out of range for vocabulary size " + std::to_string(vocabularySize));
+  }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
+// Builds a compacted projection by scatter-copying rows `ids` from `head`
+// (padded up to a multiple of QUANT_TILE_ROWS, zero-filling padding rows).
+struct CompactHeadResult final {
+  ops::Projection projection;
+  uint32_t paddedRows = 0;
+  uint64_t totalBytes = 0;
+};
+
+CompactHeadResult buildCompactHead(metal::MetalBackend &backend, const ops::Projection &head,
+                                   std::span<const uint32_t> ids) {
+  if (head.blocks().segments.size() != 1 || head.planeInputs())
+    throw std::invalid_argument("SPLASH_DRAFT_VOCAB requires a single-segment vocabulary head");
+  const ops::QuantizedSegment &tensor = head.blocks().segments.front();
+  const uint32_t compactCount = static_cast<uint32_t>(ids.size());
+  const uint32_t paddedRows = static_cast<uint32_t>(
+      ((uint64_t{compactCount} + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS) * QUANT_TILE_ROWS);
+
+  ops::QuantizedSegment segment;
+  uint64_t totalBytes = 0;
+  if (tensor.isFloat()) {
+    const uint64_t rowBytes = ops::QuantizedSegment::rowBytes(tensor.formatId, tensor.inputSize);
+    const auto *srcRows = static_cast<const uint8_t *>(tensor.plane0.contents());
+    if (!srcRows)
+      throw std::runtime_error("SPLASH_DRAFT_VOCAB requires CPU-accessible head weights");
+    const uint64_t dstBytes = uint64_t{paddedRows} * rowBytes;
+    metal::MetalBuffer dstBuf =
+        backend.allocateBuffer(dstBytes, metal::BufferStorage::Shared, "draft-compact-head-rows");
+    auto *dstRows = static_cast<uint8_t *>(dstBuf.contents());
+    std::memset(dstRows, 0, dstBytes);
+    for (uint32_t dstRow = 0; dstRow < compactCount; ++dstRow) {
+      std::memcpy(dstRows + uint64_t{dstRow} * rowBytes, srcRows + uint64_t{ids[dstRow]} * rowBytes, rowBytes);
+    }
+    segment = ops::QuantizedSegment::rows(tensor.formatId, paddedRows, tensor.inputSize, std::move(dstBuf));
+    totalBytes = dstBytes;
+  } else {
+    const QuantFormat &fmt = tensor.format();
+    const uint32_t groups = tensor.inputSize / 32;
+    const uint32_t metaUnits = groups / fmt.meta_groups;
+    const auto *srcP0 = static_cast<const uint8_t *>(tensor.plane0.contents());
+    const auto *srcP1 = fmt.plane1_bytes ? static_cast<const uint8_t *>(tensor.plane1.contents()) : nullptr;
+    const auto *srcMeta = static_cast<const uint8_t *>(tensor.meta.contents());
+    if (!srcP0 || !srcMeta || (fmt.plane1_bytes && !srcP1))
+      throw std::runtime_error("SPLASH_DRAFT_VOCAB requires CPU-accessible head weight planes");
+
+    const uint64_t plane0Bytes = uint64_t{paddedRows} * groups * fmt.plane0_bytes;
+    const uint64_t plane1Bytes = fmt.plane1_bytes ? uint64_t{paddedRows} * groups * fmt.plane1_bytes : 0;
+    const uint64_t metaBytes = uint64_t{paddedRows} * metaUnits * fmt.meta_bytes;
+
+    metal::MetalBuffer dstP0Buf =
+        backend.allocateBuffer(plane0Bytes, metal::BufferStorage::Shared, "draft-compact-head-plane0");
+    auto *dstP0 = static_cast<uint8_t *>(dstP0Buf.contents());
+    std::memset(dstP0, 0, plane0Bytes);
+
+    metal::MetalBuffer dstP1Buf;
+    uint8_t *dstP1 = nullptr;
+    if (plane1Bytes) {
+      dstP1Buf = backend.allocateBuffer(plane1Bytes, metal::BufferStorage::Shared, "draft-compact-head-plane1");
+      dstP1 = static_cast<uint8_t *>(dstP1Buf.contents());
+      std::memset(dstP1, 0, plane1Bytes);
+    }
+
+    metal::MetalBuffer dstMetaBuf =
+        backend.allocateBuffer(metaBytes, metal::BufferStorage::Shared, "draft-compact-head-meta");
+    auto *dstMeta = static_cast<uint8_t *>(dstMetaBuf.contents());
+    std::memset(dstMeta, 0, metaBytes);
+
+    for (uint32_t dstRow = 0; dstRow < compactCount; ++dstRow) {
+      const uint32_t srcRow = ids[dstRow];
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint64_t srcIdx = quant_tile_index(srcRow, g, groups);
+        const uint64_t dstIdx = quant_tile_index(dstRow, g, groups);
+        std::memcpy(dstP0 + dstIdx * fmt.plane0_bytes, srcP0 + srcIdx * fmt.plane0_bytes, fmt.plane0_bytes);
+        if (dstP1)
+          std::memcpy(dstP1 + dstIdx * fmt.plane1_bytes, srcP1 + srcIdx * fmt.plane1_bytes, fmt.plane1_bytes);
+      }
+      for (uint32_t m = 0; m < metaUnits; ++m) {
+        const uint64_t srcIdx = quant_tile_index(srcRow, m, metaUnits);
+        const uint64_t dstIdx = quant_tile_index(dstRow, m, metaUnits);
+        std::memcpy(dstMeta + dstIdx * fmt.meta_bytes, srcMeta + srcIdx * fmt.meta_bytes, fmt.meta_bytes);
+      }
+    }
+
+    segment = ops::QuantizedSegment::planes(tensor.formatId, paddedRows, tensor.inputSize, std::move(dstP0Buf),
+                                            std::move(dstP1Buf), std::move(dstMetaBuf));
+    totalBytes = plane0Bytes + plane1Bytes + metaBytes;
+  }
+
+  ops::Projection compact(paddedRows, head.inputSize, ops::BlockWeights{{std::move(segment)}});
+  compact.destination = head.destination;
+  compact.rotation = head.rotation;
+  return {std::move(compact), paddedRows, totalBytes};
 }
 
 } // namespace
@@ -155,6 +278,23 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
       (finish.tokens != head.outputSize && subset != ops::DraftVocabulary{}))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
+
+  if (const char *vocabPath = std::getenv("SPLASH_DRAFT_VOCAB"); vocabPath && vocabPath[0] != '\0') {
+    const std::vector<uint32_t> ids = loadCompactVocabIds(vocabPath, finish.tokens);
+    compactVocabColumns_ = static_cast<uint32_t>(ids.size());
+    const uint64_t idsBytes = uint64_t{compactVocabColumns_} * sizeof(uint32_t);
+    compactVocabIds_ = backend_.allocateBuffer(idsBytes, metal::BufferStorage::Shared, "draft-compact-vocab-ids");
+    std::memcpy(compactVocabIds_.contents(), ids.data(), idsBytes);
+    compactHolds_.assign(finish.tokens, 0);
+    for (const uint32_t id : ids)
+      compactHolds_[id] = 1;
+    CompactHeadResult built = buildCompactHead(backend_, head_, ids);
+    compactHead_ = std::move(built.projection);
+    const double mib = static_cast<double>(built.totalBytes + idsBytes) / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "SPLASH_DRAFT_VOCAB: loaded %s (%u unique tokens, %u padded rows, %.2f MiB)\n",
+                 vocabPath, compactVocabColumns_, built.paddedRows, mib);
+  }
 }
 
 ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
@@ -179,7 +319,25 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   if (cacheLengths.size() != lanes.size() || lanes.size() > anchors.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length and a tree");
   std::ranges::transform(lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, std::span(anchors).first(lanes.size()))};
+  const std::span<const uint32_t> anchorSpan = std::span(anchors).first(lanes.size());
+  if (compactVocabIds_) {
+    if (tokens.size() != anchorSpan.size())
+      throw std::invalid_argument("a draft step's lanes each have tokens and an anchor");
+    const auto holds = [&](uint32_t token) {
+      return token < compactHolds_.size() && compactHolds_[token] != 0;
+    };
+    bool allInCompact = true;
+    for (size_t lane = 0; lane < anchorSpan.size(); ++lane) {
+      const std::span<const uint32_t> read = tokens[lane];
+      if (!holds(anchorSpan[lane]) ||
+          !std::ranges::all_of(read.last(std::min<size_t>(read.size(), kVocabularyWindow - 1)), holds)) {
+        allInCompact = false;
+        break;
+      }
+    }
+    return {cacheLengths, lanes, {}, allInCompact};
+  }
+  return {cacheLengths, lanes, vocabulary(subset_, tokens, anchorSpan), false};
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
@@ -190,6 +348,13 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
+  if (step.useCompactVocab) {
+    selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, {},
+                  compactHead_.outputSize, step.lanes,
+                  operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap,
+                  compactVocabIds_, compactVocabColumns_);
+    return;
+  }
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
@@ -358,7 +523,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // DecodeArena::linearScratchSize): only the draft's own projections keep
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
-  const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  const ops::Projection &vocabularyProjection = step.useCompactVocab ? compactHead_ : head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
       graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,

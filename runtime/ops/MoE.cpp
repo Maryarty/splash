@@ -313,16 +313,18 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
                 const MoeCombineConvolution *convolution) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
-  const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken()};
+  const bool hasResidual = static_cast<bool>(buffers.residual);
+  const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken(), hasResidual ? 0u : 1u};
+  const metal::MetalBuffer &residual = hasResidual ? buffers.residual : scratch.expertOutput;
   if (convolution) {
     MoE::addCombineConvolution(
-        graph, {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, buffers.residual, params},
+        graph, {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, residual, params},
         *convolution);
     return;
   }
   graph.add("moe_combine",
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
-             buffers.residual, buffers.output},
+             residual, buffers.output},
             params, {plan.rows(), shape.hiddenSize / 256, 1});
 }
 
@@ -336,7 +338,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeWorkspace &required = plan.workspace();
   const uint64_t hiddenRows = uint64_t{rows} * shape.hiddenSize * sizeof(uint16_t);
   requireBytes(buffers.input, uint64_t{plan.inputRows()} * shape.hiddenSize * sizeof(uint16_t), "MoE input");
-  requireBytes(buffers.residual, hiddenRows, "MoE residual");
+  if (buffers.residual) requireBytes(buffers.residual, hiddenRows, "MoE residual");
   requireBytes(buffers.output, hiddenRows, "MoE output");
   const MoeScratch &scratch = buffers.scratch;
   for (const MoeScratchField &field : kMoeScratchFields)
@@ -409,7 +411,8 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
   const uint64_t routes = uint64_t{c.rows.rows} * sums.routes_per_row;
   requireBytes(combine.routeRows, routes * sizeof(uint32_t), "MoE combine route rows");
   requireBytes(combine.routingWeights, routes * sizeof(float), "MoE combine routing weights");
-  requireBytes(combine.residual, uint64_t{c.rows.rows} * sums.hidden_size * sizeof(uint16_t), "MoE combine residual");
+  if (!sums.skip_residual)
+    requireBytes(combine.residual, uint64_t{c.rows.rows} * sums.hidden_size * sizeof(uint16_t), "MoE combine residual");
   const ShortConvolutionParams p =
       ShortConvolution::verifyParams(c.buffers, c.shape, c.stateIn, c.state, c.layout, c.rows, c.tree, c.tape);
   const auto in = laneBindings(c.stateIn);

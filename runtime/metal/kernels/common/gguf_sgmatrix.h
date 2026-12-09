@@ -66,9 +66,15 @@ inline void write_input(device float *table, device float *sums, uint width, uin
                         uint row, uint lane, bfloat a, bfloat b) {
   const uint2 l = klogical(2 * lane);
   // The register tile folds the reciprocal scale into its odd-pair operands.
+  // Store clamped FP16 values in the first half of each Table16F tile slot so
+  // Apple7/8's register tile loads half the activation bytes and runs
+  // FP16xFP16->FP32 MMA while keeping the per-tile stride and host sizing unchanged.
   const float scale = l.x & 1 ? 0.0625f : 1.0f;
-  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y, row)] = float(a) * scale;
-  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y + 1, row)] = float(b) * scale;
+  device half *h = reinterpret_cast<device half *>(table);
+  h[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y, row)] =
+      half(clamp(float(a) * scale, -65504.0f, 65504.0f));
+  h[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y + 1, row)] =
+      half(clamp(float(b) * scale, -65504.0f, 65504.0f));
   write_input_sums(sums, width, span, row, lane, a, b);
 }
 

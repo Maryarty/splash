@@ -173,7 +173,6 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
   }
   if (!p.inject) return;
   dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) scratch[simdgroup] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;
@@ -224,7 +223,7 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   // simdgroup % kSimdgroups.
   sum = simd_sum(sum);
   if (lane == 0) scratch[simdgroup] = sum;
-  if (kCombines) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (kCombines && !Staged) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   else threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     float total = 0.0f;
@@ -257,7 +256,8 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
         for (uint i = 0; i < kNormValues; ++i)
           dot += w[s * kNormHidden + tid + i * kRowThreads] * values[tid + i * kRowThreads];
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (first + kStagedStreams < kStreams)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   } else {
     device const float *w = inject + ulong(q) * width;
@@ -273,7 +273,6 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   }
   if (!p.inject) return;
   dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) scratch[simdgroup] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;

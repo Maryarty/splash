@@ -510,25 +510,38 @@ inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
   const uint gathered = min(atomic_load_explicit(&scratch.gathered,
                                                  memory_order_relaxed),
                             kVocabularyThreads);
-  uint key = 0;
-  uint id = 0;
-  uint rank = 0;
-  if (thread_index < gathered) {
-    key = scratch.keys[thread_index];
-    id = scratch.ids[thread_index];
-    for (uint other = 0; other < gathered; ++other) {
-      const uint other_key = scratch.keys[other];
-      rank += other_key > key || (other_key == key && scratch.ids[other] < id)
-                  ? 1u
-                  : 0u;
+  if (gathered > 1u) {
+    const uint sort_size = 1u << (32u - clz(gathered - 1u));
+    if (thread_index >= gathered && thread_index < sort_size) {
+      scratch.keys[thread_index] = 0u;
+      scratch.ids[thread_index] = 0xffffffffu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= sort_size; k <<= 1u) {
+      for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+        if (thread_index < sort_size) {
+          const uint partner = thread_index ^ j;
+          if (partner > thread_index) {
+            const uint k0 = scratch.keys[thread_index];
+            const uint id0 = scratch.ids[thread_index];
+            const uint k1 = scratch.keys[partner];
+            const uint id1 = scratch.ids[partner];
+            const bool ascending = (thread_index & k) == 0u;
+            const bool swap = ascending
+                                  ? (k1 > k0 || (k1 == k0 && id1 < id0))
+                                  : (k0 > k1 || (k0 == k1 && id0 < id1));
+            if (swap) {
+              scratch.keys[thread_index] = k1;
+              scratch.ids[thread_index] = id1;
+              scratch.keys[partner] = k0;
+              scratch.ids[partner] = id0;
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index < gathered) {
-    scratch.keys[rank] = key;
-    scratch.ids[rank] = id;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index == 0) {
     uint count = ranked ? 0 : bracket.hi_count;
     float mass = ranked ? 0.0f : bracket.hi_mass;
@@ -1027,24 +1040,35 @@ kernel void decode_sample_penalize(
     device const SplashTreeRow *tree [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
     constant SamplingPenaltyParams &params [[buffer(5)]],
-    uint2 position [[thread_position_in_grid]]) {
+    uint2 position [[thread_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint2 threads [[threads_per_threadgroup]]) {
   const uint token = position.x;
   const uint entry = position.y;
-  if (token >= params.vocabulary || entry >= params.entries)
+  if (entry >= params.entries)
     return;
   const SplashLaneRows lane = lane_rows[params.lane[entry]];
   const uint rows = lane.rows;
-  device const uint *inputs = input_tokens + lane.first;
+  threadgroup uint cached_inputs[SPLASH_TARGET_VERIFY_ROWS];
+  threadgroup uint cached_ancestors[SPLASH_TARGET_VERIFY_ROWS];
+  for (uint r = thread_index; r < rows; r += threads.x) {
+    if (r > 0)
+      cached_inputs[r] = input_tokens[lane.first + r];
+    cached_ancestors[r] = tree[lane.first + r].ancestors;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (token >= params.vocabulary)
+    return;
   uint drafted = 0;
   for (uint row = 1; row < rows; ++row)
-    drafted |= uint(inputs[row] == token) << row;
+    drafted |= uint(cached_inputs[row] == token) << row;
   const uint word =
       words[ulong(params.table_row[entry]) * params.vocabulary + token];
   if (!word && !drafted)
     return;
   device float *column = logits + ulong(lane.first) * params.vocabulary + token;
   for (uint row = 0; row < rows; ++row) {
-    const uint path = tree[lane.first + row].ancestors;
+    const uint path = cached_ancestors[row];
     const uint count = (word & SPLASH_PENALTY_COUNT_MASK) + popcount(drafted & path & ~1u);
     if (!count && !(word & SPLASH_PENALTY_PROMPT_BIT))
       continue;
@@ -1110,7 +1134,8 @@ kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    device const uint *vocab_ids [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1225,9 +1250,13 @@ kernel void draft_select_top16_sharded(
     }
     if (thread_index == rank) {
       // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
-                                          ? best_id
-                                          : best_id - params.leading + params.trailing;
+      uint mapped_id = best_id;
+      if (best_id != 0xffffffffu) {
+        mapped_id = params.use_vocab_table
+                        ? vocab_ids[best_id]
+                        : (best_id < params.leading ? best_id : best_id - params.leading + params.trailing);
+      }
+      partial_ids[group * K + rank] = mapped_id;
       partial_values[group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)

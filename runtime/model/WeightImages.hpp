@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <span>
@@ -110,6 +111,7 @@ private:
     std::string component;
     metal::MetalBuffer buffer;
     ImageWriter write;
+    std::filesystem::path cachePath;
   };
   // The write of the last image restore() took back, on its thread: whether
   // it ended, and how it failed.

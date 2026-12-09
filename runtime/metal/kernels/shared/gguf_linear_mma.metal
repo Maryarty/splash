@@ -31,9 +31,7 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
                    counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0, thread_index, &arrival,
                    [&](uint row, uint column, float v) {
                      const ulong o = ulong(row) * p.out_stride + column0 + column;
-                     if constexpr (Ep == EpResidual) v += float(aux[o]);
-                     if constexpr (Ep == EpUpWithGate) v = float(bfloat(v)) * splash_silu(float(aux[o]));
-                     output[o] = Out(v);
+                     output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
                    });
 }
 template <class Out>
@@ -48,7 +46,8 @@ using GgufDecodeMmaKernel = void(device bfloat *, device uchar *, device uchar *
   GGUF_DECODE_MMA(F, f, 32, ep, Ep, Out)
 #define GGUF_DECODE_MMA_FORMAT(F, f)                                                                           \
   GGUF_DECODE_MMA_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_MMA_ROWS(F, f, a_f32, EpNone, float)               \
-  GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)
+  GGUF_DECODE_MMA_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_MMA_ROWS(F, f, g, EpUpWithGate, bfloat)        \
+  GGUF_DECODE_MMA_ROWS(F, f, l, EpHyperLow, bfloat)
 QUANT_FORMATS(GGUF_DECODE_MMA_FORMAT)
 #undef GGUF_DECODE_MMA_FORMAT
 #undef GGUF_DECODE_MMA_ROWS

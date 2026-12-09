@@ -28,6 +28,17 @@ using sgmatrix::Lane;
 using sgmatrix::lane_map;
 using sgmatrix::te;
 
+// c += a x b for exact half cache values and half queries/probabilities.
+__attribute__((always_inline)) inline void mma(thread float2 &c, half2 a, half2 b) {
+  simdgroup_half8x8 A, B;
+  simdgroup_float8x8 C, D;
+  te(A) = a;
+  te(B) = b;
+  te(C) = c;
+  simdgroup_multiply_accumulate(D, A, B, C);
+  c = te(D);
+}
+
 // c += a x b for exact half cache values and fp32 queries/probabilities.
 __attribute__((always_inline)) inline void mma(thread float2 &c, half2 a, float2 b) {
   simdgroup_half8x8 A;
@@ -209,7 +220,13 @@ __attribute__((always_inline)) inline void tile(
 #pragma unroll
       for (uint t = 0; t < 8; ++t) {
         const uint d = 64 * b + block_dimension(fm, t);
-        queries[(b * 8 + t) * 32 + lane] = uint(q0[d]) | (uint(q1[d]) << 16);
+        const uint packed = uint(q0[d]) | (uint(q1[d]) << 16);
+        if constexpr (Quantized) {
+          queries[(b * 8 + t) * 32 + lane] =
+              as_type<uint>(half2(clamp(bfloat_pair(packed), -65504.0f, 65504.0f)));
+        } else {
+          queries[(b * 8 + t) * 32 + lane] = packed;
+        }
       }
   }
   // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
@@ -253,8 +270,12 @@ __attribute__((always_inline)) inline void tile(
         KeyRun<CacheElement> run;
         run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
-        for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+        for (uint t = 0; t < 8; ++t) {
+          if constexpr (Quantized)
+            mma(scores[s], run.step(t), as_type<half2>(queries[(b * 8 + t) * 32 + lane]));
+          else
+            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+        }
       }
 
     // Online softmax, as splash_attention_page_softmax: key scale, then
@@ -308,11 +329,18 @@ __attribute__((always_inline)) inline void tile(
         output[d] *= scale;
     }
     // P^T tile s is the score tile's own fragment: B[k = fm][n = fn].
-    float2 weights[4];
+    using WeightElem = conditional_t<Quantized, half2, float2>;
+    WeightElem weights[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
-      weights[s] = float2(seen[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
-                          seen[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      if constexpr (Quantized) {
+        weights[s] = half2(clamp(float2(seen[s].x ? probability[s].x * value_scale[s] : 0.0f,
+                                        seen[s].y ? probability[s].y * value_scale[s] : 0.0f),
+                                 -65504.0f, 65504.0f));
+      } else {
+        weights[s] = float2(seen[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
+                            seen[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      }
     }
 
     // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T, each output tile

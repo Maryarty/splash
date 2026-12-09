@@ -180,8 +180,10 @@ void LinearPlan::requireConfiguration() const {
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
-      c.tile != LinearTile::GgufMatrix)
-    throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
+      c.tile != LinearTile::GgufMatrix && c.tile != LinearTile::GgufRegister &&
+      (c.tile != LinearTile::GgufStaged || c.decodeInt8))
+    throw std::invalid_argument(
+        "only the column, matrix, register and non-int8 staged block tiles run the hyper-connection low step");
   if (c.oneGateUpPass &&
       ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn && !c.fp32Table) ||
        (c.tile != LinearTile::GgufRegister && workload_.rows > kMaximumPairRows) ||
@@ -666,7 +668,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   };
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.
-  if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
     std::vector<const QuantizedSegment *> order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
     std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
@@ -811,7 +813,9 @@ void Linear::addGgufFloatSegment(metal::CommandGraph &graph, const LinearBuffers
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
   const LinearTile tile = plan.configuration().tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
+  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix ||
+          tile == LinearTile::GgufRegister ||
+          (tile == LinearTile::GgufStaged && !plan.configuration().decodeInt8)) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }

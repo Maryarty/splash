@@ -99,7 +99,8 @@ __attribute__((always_inline)) inline void sparse_tile(
     ancestors = uint2(tree.rows[tile_row.x].ancestors & (attended ? attended[tile_row.x] : ~0u),
                       tree.rows[tile_row.y].ancestors & (attended ? attended[tile_row.y] : ~0u));
 
-  uint queries[4][8];
+  using QueryElem = conditional_t<Quantized, half2, uint>;
+  QueryElem queries[4][8];
   {
     device const ushort *q0 = reinterpret_cast<device const ushort *>(tile_queries) + row * D;
     device const ushort *q1 = q0 + D;
@@ -108,7 +109,11 @@ __attribute__((always_inline)) inline void sparse_tile(
 #pragma unroll
       for (uint t = 0; t < 8; ++t) {
         const uint d = 64 * b + block_dimension(fm, t);
-        queries[b][t] = uint(q0[d]) | (uint(q1[d]) << 16);
+        const uint packed = uint(q0[d]) | (uint(q1[d]) << 16);
+        if constexpr (Quantized)
+          queries[b][t] = half2(clamp(bfloat_pair(packed), -65504.0f, 65504.0f));
+        else
+          queries[b][t] = packed;
       }
   }
   float2 output[32];
@@ -182,8 +187,12 @@ __attribute__((always_inline)) inline void sparse_tile(
         KeyRun<CacheElement> run{};
         if (key_rows[s]) run.load(key_rows[s] + 64 * b + 8 * fn);
 #pragma unroll
-        for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_pair(queries[b][t]));
+        for (uint t = 0; t < 8; ++t) {
+          if constexpr (Quantized)
+            mma(scores[s], run.step(t), queries[b][t]);
+          else
+            mma(scores[s], run.step(t), bfloat_pair(queries[b][t]));
+        }
       }
 
     float2 local_max(-INFINITY);
@@ -220,11 +229,19 @@ __attribute__((always_inline)) inline void sparse_tile(
       for (uint d = 0; d < 32; ++d)
         output[d] *= scale;
     }
-    float2 weights[4];
+    using WeightElem = conditional_t<Quantized, half2, float2>;
+    WeightElem weights[4];
 #pragma unroll
-    for (uint s = 0; s < 4; ++s)
-      weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
-                          allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+    for (uint s = 0; s < 4; ++s) {
+      if constexpr (Quantized) {
+        weights[s] = half2(clamp(float2(allowed[s].x ? probability[s].x * value_scale[s] : 0.0f,
+                                        allowed[s].y ? probability[s].y * value_scale[s] : 0.0f),
+                                 -65504.0f, 65504.0f));
+      } else {
+        weights[s] = float2(allowed[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
+                            allowed[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      }
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const CacheElement *value_row = scratch.values + fm * N + 4 * fn;

@@ -34,7 +34,10 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kSimdgroups * kStreams];
+  threadgroup float key_scratch[kSimdgroups * kStreams];
+  threadgroup float query_scratch[kSimdgroups * kStreams];
+  threadgroup float value_scratch[kSimdgroups];
+  threadgroup float dot_scratch[kSimdgroups * kStreams];
   if (row >= p.rows) return;
   const uint width = p.streams * p.hidden;
   device const bfloat *k = key + ulong(row) * width;
@@ -47,8 +50,34 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
       key_sums[s] += kv * kv;
       query_sums[s] += qv * qv;
     }
-  reduce_streams(key_sums, p.streams, scratch, lane, sg);
-  reduce_streams(query_sums, p.streams, scratch, lane, sg);
+  // The gated values' norms: every stream holds the value times one gate.
+  float value_sum = 0.0f;
+  for (uint d = tid; d < p.hidden; d += kRowThreads) {
+    const float vv = float(v[d]);
+    value_sum += vv * vv;
+  }
+  for (uint s = 0; s < p.streams; ++s) {
+    const float ks = simd_sum(key_sums[s]);
+    const float qs = simd_sum(query_sums[s]);
+    if (lane == 0) {
+      key_scratch[sg * kStreams + s] = ks;
+      query_scratch[sg * kStreams + s] = qs;
+    }
+  }
+  const float vs = simd_sum(value_sum);
+  if (lane == 0) value_scratch[sg] = vs;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 0; s < p.streams; ++s) {
+    float kt = 0.0f, qt = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) {
+      kt += key_scratch[g * kStreams + s];
+      qt += query_scratch[g * kStreams + s];
+    }
+    key_sums[s] = kt;
+    query_sums[s] = qt;
+  }
+  value_sum = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) value_sum += value_scratch[g];
   float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < p.streams; ++s) {
     const float ks = rsqrt(key_sums[s] / p.hidden + kRmsEpsilon);
@@ -58,24 +87,22 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
       dots[s] += (float(k[c]) * ks * key_norm[c]) * (x[c] * qs * query_norm[c]);
     }
   }
-  reduce_streams(dots, p.streams, scratch, lane, sg);
+  for (uint s = 0; s < p.streams; ++s) {
+    const float ds = simd_sum(dots[s]);
+    if (lane == 0) dot_scratch[sg * kStreams + s] = ds;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float gate[kStreams];
   for (uint s = 0; s < p.streams; ++s) {
-    const float score = dots[s] / sqrt(float(p.hidden));
+    float dt = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) dt += dot_scratch[g * kStreams + s];
+    const float score = dt / sqrt(float(p.hidden));
     gate[s] = splash_sigmoid(sign(score) * sqrt(max(abs(score), kNgramScoreFloor)));
   }
-  // The gated values' norms: every stream holds the value times one gate.
-  float value_sum = 0.0f;
-  for (uint d = tid; d < p.hidden; d += kRowThreads) {
-    const float vv = float(v[d]);
-    value_sum += vv * vv;
-  }
-  float value_sums[kStreams] = {value_sum, 0.0f, 0.0f, 0.0f};
-  reduce_streams(value_sums, 1, scratch, lane, sg);
   device float *g = gated + ulong(row) * width;
   device bfloat *out = convolution_input + ulong(row) * width;
   for (uint s = 0; s < p.streams; ++s) {
-    const float cs = rsqrt(gate[s] * gate[s] * value_sums[0] / p.hidden + kRmsEpsilon);
+    const float cs = rsqrt(gate[s] * gate[s] * value_sum / p.hidden + kRmsEpsilon);
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
       const uint c = s * p.hidden + d;
       const float gv = float(v[d]) * gate[s];

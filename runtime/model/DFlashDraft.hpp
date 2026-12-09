@@ -269,6 +269,7 @@ struct DFlashDraftStep final {
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   ops::DraftVocabulary vocabulary;
+  bool useCompactVocab = false;
 };
 
 // Builds the draft layer graph and its proposal selection
@@ -365,6 +366,11 @@ private:
   ops::LogitFinishValues finish_;
   // The head's rows of the subset's tokens.
   ops::Projection subsetHead_;
+  // Optional compact draft vocabulary loaded via SPLASH_DRAFT_VOCAB.
+  metal::MetalBuffer compactVocabIds_;
+  uint32_t compactVocabColumns_ = 0;
+  std::vector<uint8_t> compactHolds_;
+  ops::Projection compactHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

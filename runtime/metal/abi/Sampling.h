@@ -186,6 +186,8 @@ static_assert(sizeof(ThinkingCutoffParams) == 16 + (16 + 4 * SPLASH_TARGET_VERIF
 // Each proposal row's top-16 takes `shards` shards of its columns, a power of
 // two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their partials fill the
 // first of the partial values, and the edge tables follow the most shards'.
+// When `use_vocab_table` is non-zero, column c maps to `vocab_ids[c]` instead
+// of the leading/trailing split.
 struct SelectorBatchParams {
   uint32_t anchor[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t lanes;
@@ -195,9 +197,10 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  uint32_t use_vocab_table;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

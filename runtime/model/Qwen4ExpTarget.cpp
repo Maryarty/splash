@@ -127,7 +127,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.blocks = begins ? steps_.preparePrefill(index, chunks[index]) : steps_.prefillBlocks(index, chunks[index]);
     }
     step.ffn = {.input = step.buffers.normalized,
-                .residual = step.scratch.zeros,
+                .residual = {},
                 .output = step.scratch.branch,
                 .scratch = step.buffers.moe};
     if (const QwenTargetDecodeBuffers *d = step.decode) {

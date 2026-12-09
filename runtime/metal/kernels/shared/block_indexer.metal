@@ -630,6 +630,7 @@ struct IndexerSelectScratch {
   atomic_uint candidate_count;
   uint simd_counts[kSelectThreads / 32];
   uint threshold[3];
+  uint tree_words[2];
 };
 
 // A pass's threshold over its histogram of `bins` bins: the bin of the
@@ -665,17 +666,30 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+template <bool Tree>
+inline void indexer_store_word(device uint *bits, uint w, uint word, uint tree_first_word,
+                               threadgroup IndexerSelectScratch &x) {
+  if (Tree && w >= tree_first_word && w < tree_first_word + 2u)
+    x.tree_words[w - tree_first_word] = word;
+  else
+    bits[w] = word;
+}
+
 // Words [0, words) of the bitmap of a row with `complete` complete blocks,
-// whose scores `s` holds.
+// whose scores `s` holds. When `Tree` is true, words `[tree_first_word,
+// tree_first_word + 2)` are staged in `x.tree_words` instead of device memory
+// so the tree caller can patch them before a single final store.
+template <bool Tree = false>
 inline void indexer_select_row(device const float *s, uint complete, uint words, device uint *bits, uint top_blocks,
-                               threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
-  constexpr uint kBins = 1u << kSelectBits;
+                               threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg,
+                               uint tree_first_word = 0u) {
   if (complete <= top_blocks) {
     // Blocks 0..complete, the tail included; later bits stay clear.
     for (uint w = tid; w < words; w += kSelectThreads) {
       const uint first = w * 32;
       const uint end = complete + 1;
-      bits[w] = first >= end ? 0u : (end - first >= 32 ? ~0u : (1u << (end - first)) - 1u);
+      const uint word = first >= end ? 0u : (end - first >= 32 ? ~0u : (1u << (end - first)) - 1u);
+      indexer_store_word<Tree>(bits, w, word, tree_first_word, x);
     }
     return;
   }
@@ -684,7 +698,7 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
   for (int high = 30; high >= 0 && !all; high -= int(kSelectBits)) {
     const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
     const uint bins = 1u << width;
-    for (uint i = tid; i < kBins; i += kSelectThreads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+    for (uint i = tid; i < bins; i += kSelectThreads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (gathered) {
       const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
@@ -723,10 +737,52 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
   }
   // Each simdgroup writes a run of whole words, a ballot of 32 consecutive
   // scores each. Unless every score equal to the threshold is taken, a pass
-  // first counts each run's, so that the earliest are.
+  // first counts each run's, so that the earliest are. When words <=
+  // kSelectThreads (per <= 32), each lane keeps one word's above/equal ballots
+  // in 2 registers to merge the tie-count and ballot-write scans into 1 DRAM pass.
   constexpr uint kSimdgroups = kSelectThreads / 32;
   const uint per = (words + kSimdgroups - 1) / kSimdgroups;
   const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  if (!all && words <= kSelectThreads) {
+    uint my_above = 0u, my_equal = 0u;
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32 + lane;
+      const uint v = b < complete ? as_type<uint>(s[b]) & prefix_mask : 0u;
+      const uint above_ballot = uint(static_cast<simd_vote::vote_t>(simd_ballot(b < complete && v > prefix)));
+      const uint equal_ballot = uint(static_cast<simd_vote::vote_t>(simd_ballot(b < complete && v == prefix)));
+      if (lane == w - w0) {
+        my_above = above_ballot;
+        my_equal = equal_ballot;
+      }
+    }
+    const uint eq_count = popcount(my_equal);
+    const uint eq_inclusive = simd_prefix_inclusive_sum(eq_count);
+    if (lane == 31) x.simd_counts[sg] = eq_inclusive;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = eq_inclusive - eq_count;
+    for (uint g = 0; g < sg; ++g) before += x.simd_counts[g];
+    const uint w = w0 + lane;
+    if (w < w1) {
+      uint taken_equal = 0u;
+      if (before < wanted) {
+        if (before + eq_count <= wanted) {
+          taken_equal = my_equal;
+        } else {
+          uint rem = wanted - before;
+          uint m = my_equal;
+          while (rem--) {
+            const uint lowest = m & (0u - m);
+            taken_equal |= lowest;
+            m ^= lowest;
+          }
+        }
+      }
+      uint word = my_above | taken_equal;
+      if (w == complete / 32) word |= 1u << (complete % 32);
+      indexer_store_word<Tree>(bits, w, word, tree_first_word, x);
+    }
+    return;
+  }
   uint before = 0;
   if (!all) {
     uint equal = 0;
@@ -748,7 +804,7 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
         (b < complete && v > prefix) || (equal && (all || before + popcount(equals & ((1u << lane) - 1u)) < wanted));
     uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
     if (w == complete / 32) word |= 1u << (complete % 32);
-    if (lane == 0) bits[w] = word;
+    if (lane == 0) indexer_store_word<Tree>(bits, w, word, tree_first_word, x);
     before += popcount(equals);
   }
 }
@@ -797,21 +853,27 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
   const SplashTreeRow place = tree[row];
   const uint words = min(p.mask_words, ((slot + 1) / kBlock + BLOCK_INDEXER_TILE_SLACK) / 32 + 1);
   device uint *bits = mask + ulong(row) * p.mask_words;
-  indexer_select_row(scores + ulong(row) * p.score_stride, (anchor + place.depth + 1) / kBlock, words, bits,
-                     p.top_blocks, scratch, tid, lane, sg);
-  threadgroup_barrier(mem_flags::mem_device);
+  const uint first = anchor / kBlock;
+  const uint first_word = first / 32;
+  if (tid < 2u) scratch.tree_words[tid] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  indexer_select_row<true>(scores + ulong(row) * p.score_stride, (anchor + place.depth + 1) / kBlock, words, bits,
+                           p.top_blocks, scratch, tid, lane, sg, first_word);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid) return;
   uint attended = 0, depth = 0;
   for (uint rest = place.ancestors; rest; rest &= rest - 1, ++depth) {
     const uint block = (anchor + depth) / kBlock;
-    if ((bits[block / 32] >> (block % 32)) & 1u) attended |= 1u << ctz(rest);
+    if ((scratch.tree_words[block / 32 - first_word] >> (block % 32)) & 1u) attended |= 1u << ctz(rest);
   }
   row_masks[row] = attended;
-  const uint first = anchor / kBlock;
-  for (uint w = first / 32; w < min(words, (slot + 1) / kBlock / 32 + 1); ++w)
-    bits[w] &= w == first / 32 ? (1u << (first % 32)) - 1u : 0u;
+  const uint end_word = min(words, (slot + 1) / kBlock / 32 + 1);
+  for (uint w = first_word; w < end_word; ++w)
+    scratch.tree_words[w - first_word] &= w == first_word ? (1u << (first % 32)) - 1u : 0u;
   for (uint rest = attended; rest; rest &= rest - 1) {
     const uint block = (anchor + ctz(rest)) / kBlock;
-    bits[block / 32] |= 1u << (block % 32);
+    scratch.tree_words[block / 32 - first_word] |= 1u << (block % 32);
   }
+  for (uint w = first_word; w < min(words, first_word + 2u); ++w)
+    bits[w] = scratch.tree_words[w - first_word];
 }

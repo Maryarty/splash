@@ -57,10 +57,29 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   const uint w0 = min(tid * per, words), w1 = min(w0 + per, words);
   device const uint *bits = mask + (ulong(entry.first) + first_row) * p.mask_words;
   // A tile's rows, unrolled over an entry's row bits, so that each row's word
-  // stays in a register; a short last tile's missing rows read as zero.
+  // stays in a register; a short last tile's missing rows read as zero. Cache
+  // up to kCachedWords mask words per thread in registers on pass 1 and reuse
+  // them on pass 2 (covers up to 128K context with zero fallback DRAM reads).
   constexpr uint RowBits = SPLASH_ATTENTION_BLOCK_ROW_BITS;
+  constexpr uint kCachedWords = 4u;
+  uint cached_rows[kCachedWords][RowBits] = {};
+  const uint cached_count = min(w1 - w0, kCachedWords);
   uint attended = 0;
-  for (uint w = w0; w < w1; ++w) {
+#pragma unroll
+  for (uint k = 0; k < kCachedWords; ++k) {
+    if (k < cached_count) {
+      const uint w = w0 + k;
+      uint any = 0;
+#pragma unroll
+      for (uint r = 0; r < RowBits; ++r) {
+        const uint v = r < rows ? bits[ulong(r) * p.mask_words + w] : 0u;
+        cached_rows[k][r] = v;
+        any |= v;
+      }
+      attended += popcount(any & splash_history_word_bits(blocks, w));
+    }
+  }
+  for (uint w = w0 + cached_count; w < w1; ++w) {
     uint any = 0;
 #pragma unroll
     for (uint r = 0; r < RowBits; ++r)
@@ -75,7 +94,29 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   for (uint g = 0; g < sg; ++g)
     before += simd_counts[g];
   device uint *list = lists + ulong(s.list + tile) * p.stride;
-  for (uint w = w0; w < w1; ++w) {
+#pragma unroll
+  for (uint k = 0; k < kCachedWords; ++k) {
+    if (k < cached_count) {
+      const uint w = w0 + k;
+      uint any = 0;
+#pragma unroll
+      for (uint r = 0; r < RowBits; ++r)
+        any |= cached_rows[k][r];
+      any &= splash_history_word_bits(blocks, w);
+      while (any) {
+        const uint b = ctz(any);
+        any &= any - 1;
+        uint entry = (w * 32 + b) << SPLASH_ATTENTION_BLOCK_ROW_BITS;
+#pragma unroll
+        for (uint r = 0; r < RowBits; ++r)
+          entry |= (cached_rows[k][r] >> b & 1u) << r;
+        if (before < p.stride)
+          list[before] = entry;
+        ++before;
+      }
+    }
+  }
+  for (uint w = w0 + cached_count; w < w1; ++w) {
     uint row_bits[RowBits];
     uint any = 0;
 #pragma unroll

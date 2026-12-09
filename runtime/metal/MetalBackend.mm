@@ -452,9 +452,16 @@ struct MetalAllocation {
     // holds the addresses of (MetalBackend::setTableReach), which each
     // encoder that uses those bytes declares. Ranges never overlap.
     std::vector<TableReach> reaches;
-    // The owner of wrapped memory (MetalBackend::wrapSharedMemory), which is
-    // never released: our views keep it as well as Metal's deallocator.
+    // The owner of wrapped memory (MetalBackend::wrapSharedMemory or
+    // MetalBackend::restoreWrappedMemory): our views keep it as well as
+    // Metal's deallocator.
     std::shared_ptr<void> owner;
+    // Whether releaseMemory() may detach wrapped memory (true for
+    // restoreWrappedMemory, false for wrapSharedMemory).
+    bool wrappedReleasable = false;
+    // Whether attach()/detach() keeps this buffer in the backend's residency
+    // set.
+    bool pinResidency = true;
     // The residency set the buffer belongs to, held weakly as allocations
     // may outlive the backend. The set retains the buffer, and with it its
     // memory, so the last view takes it out.
@@ -463,11 +470,14 @@ struct MetalAllocation {
     // and writing (MetalBackend::Impl::EncoderResidency, its only writer).
     uint64_t declaredIn[2] = {};
 
-    // Takes the buffer, which joins the residency set and the accounting.
+    // Takes the buffer, which joins the residency set (when pinResidency) and
+    // the accounting.
     void attach(id<MTLBuffer> allocated) {
         buffer = allocated;
         bytes = allocated.allocatedSize;
-        if (auto kept = residency.lock()) kept->add(buffer);
+        if (pinResidency) {
+            if (auto kept = residency.lock()) kept->add(buffer);
+        }
         raisePeak(accounting->peakAllocatedBytes,
                   accounting->allocatedBytes.fetch_add(
                       bytes, std::memory_order_relaxed) + bytes);
@@ -475,10 +485,15 @@ struct MetalAllocation {
     // Lets the buffer go: it leaves the residency set and the accounting.
     void detach() noexcept {
         if (!buffer) return;
-        if (auto kept = residency.lock()) kept->remove(buffer);
+        if (pinResidency) {
+            if (auto kept = residency.lock()) kept->remove(buffer);
+        }
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
         buffer = nil;
         bytes = 0;
+        owner.reset();
+        wrappedReleasable = false;
+        pinResidency = true;
     }
 
     ~MetalAllocation() { detach(); }
@@ -2659,7 +2674,7 @@ MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
 
 void MetalBackend::releaseMemory(const MetalBuffer &buffer) {
     MetalAllocation &allocation = impl_->baseAllocation(buffer);
-    if (allocation.owner)
+    if (allocation.owner && !allocation.wrappedReleasable)
         throw MetalBackendError("wrapped memory is its owner's to release");
     if (!allocation.buffer)
         throw MetalBackendError("Metal buffer memory is already released");
@@ -2675,8 +2690,40 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     MetalAllocation &allocation = impl_->baseAllocation(buffer);
     if (allocation.buffer)
         throw MetalBackendError("Metal buffer memory is not released");
+    allocation.pinResidency = true;
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
+    impl_->sampleDeviceMemory();
+}
+
+void MetalBackend::restoreWrappedMemory(const MetalBuffer &buffer, void *address,
+                                        std::shared_ptr<void> owner,
+                                        bool pinResidency) {
+    checkOperation();
+    MetalAllocation &allocation = impl_->baseAllocation(buffer);
+    if (allocation.storage != BufferStorage::Shared)
+        throw MetalBackendError("only a Shared Metal buffer can wrap memory");
+    if (allocation.buffer || allocation.owner)
+        throw MetalBackendError("Metal buffer memory is not released");
+    const uint64_t page = static_cast<uint64_t>(getpagesize());
+    if (!address || !owner ||
+        reinterpret_cast<uintptr_t>(address) % page ||
+        allocation.length % page) {
+        throw MetalBackendError(
+            "wrapped memory needs an owner and whole pages");
+    }
+    id<MTLBuffer> wrapped = [impl_->device
+        newBufferWithBytesNoCopy:address
+                          length:allocation.length
+                         options:MTLResourceStorageModeShared
+                     deallocator:^(void *, NSUInteger) { (void)owner; }];
+    if (!wrapped)
+        throw MetalAllocationError("zero-copy Metal buffer creation failed");
+    if (allocation.label) wrapped.label = allocation.label;
+    allocation.owner = owner;
+    allocation.wrappedReleasable = true;
+    allocation.pinResidency = pinResidency;
+    allocation.attach(wrapped);
     impl_->sampleDeviceMemory();
 }
 

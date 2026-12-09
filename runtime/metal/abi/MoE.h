@@ -79,8 +79,12 @@ inline uint32_t moe_matmul_rows(uint32_t rows, uint32_t tile_rows) {
 // the MoE test's expected tile kinds and the MoE benchmark's share of column
 // tiles all ask this.
 template <typename Tiles>
+inline bool moe_column_tile(Tiles tiles, uint32_t t, MoeTileDescriptor tile) {
+  return tile.rows <= GGUF_COLUMN_ROWS && (t == 0 || tiles[t - 1].expert != tile.expert);
+}
+template <typename Tiles>
 inline bool moe_column_tile(Tiles tiles, uint32_t t) {
-  return tiles[t].rows <= GGUF_COLUMN_ROWS && (t == 0 || tiles[t - 1].expert != tiles[t].expert);
+  return moe_column_tile(tiles, t, tiles[t]);
 }
 
 // Whether Apple7/8's MMA expert passes (kernels/shared/moe_gguf_mma.metal) of `tile_rows`-row tiles run a projection
@@ -358,10 +362,15 @@ struct MoeCombineParams {
   uint32_t rows;
   uint32_t hidden_size;
   uint32_t routes_per_row;
+#ifndef __METAL_VERSION__
+  uint32_t skip_residual = 0;
+#else
+  uint32_t skip_residual;
+#endif
 };
 
-static_assert(sizeof(MoeCombineParams) == 12,
-              "MoE combine parameters are 12 bytes on both sides");
+static_assert(sizeof(MoeCombineParams) == 16,
+              "MoE combine parameters are 16 bytes on both sides");
 
 // A verify step's combine with the short convolution of its rows
 // (moe_combine_convolution, ops::MoeCombineConvolution): the combine's, and
@@ -379,5 +388,5 @@ struct MoeCombineConvolutionParams {
   struct ShortConvolutionParams convolution;
 };
 
-static_assert(sizeof(MoeCombineConvolutionParams) == 116,
-              "MoE combine convolution parameters are 116 bytes on both sides");
+static_assert(sizeof(MoeCombineConvolutionParams) == 120,
+              "MoE combine convolution parameters are 120 bytes on both sides");

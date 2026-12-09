@@ -56,17 +56,27 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
-                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
+                        metal::MetalBuffer vocabIds, uint32_t vocabColumns) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
   if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
     throw std::invalid_argument("a draft selector's rows take a power of two of shards, 2 to its most");
   if (!(softcap >= 0.0F && std::isfinite(softcap)))
     throw std::invalid_argument("invalid draft selector softcap");
-  if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
-    throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+  const bool useVocabTable = static_cast<bool>(vocabIds);
+  uint32_t columns = 0;
+  if (useVocabTable) {
+    if (!vocabColumns || vocabColumns > vocabulary_)
+      throw std::invalid_argument("invalid draft vocabulary table columns");
+    columns = vocabColumns;
+    requireBytes(vocabIds, uint64_t{columns} * sizeof(uint32_t), "draft vocabulary ids");
+  } else {
+    if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
+      throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+    columns = vocabulary.columns(vocabulary_);
+  }
   const uint32_t count = static_cast<uint32_t>(lanes.size());
-  const uint32_t columns = vocabulary.columns(vocabulary_);
   if (stride < columns)
     throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
   SelectorBatchParams params{};
@@ -74,9 +84,10 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.vocabulary = vocabulary_;
   params.columns = columns;
   params.stride = stride;
-  params.leading = vocabulary.leading;
-  params.trailing = vocabulary.trailing;
+  params.leading = useVocabTable ? 0u : vocabulary.leading;
+  params.trailing = useVocabTable ? 0u : vocabulary.trailing;
   params.shards = shards;
+  params.use_vocab_table = useVocabTable ? 1u : 0u;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;
@@ -130,7 +141,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
   graph.add("draft_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
+            {buffers.logits, buffers.partialIds, buffers.partialValues,
+             useVocabTable ? std::move(vocabIds) : buffers.partialIds},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,

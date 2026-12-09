@@ -29,6 +29,11 @@ public:
   static constexpr uint32_t kBlockRows = SPLASH_TARGET_VERIFY_ROWS;
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t kRefitCycles = 64;
+  static constexpr std::array<uint32_t, 3> kWarmupRefitCycles{8, 16, 32};
+  [[nodiscard]] static constexpr bool shouldRefit(uint64_t cycle) noexcept {
+    return cycle % kRefitCycles == 0 || cycle == kWarmupRefitCycles[0] || cycle == kWarmupRefitCycles[1] ||
+           cycle == kWarmupRefitCycles[2];
+  }
   static constexpr uint32_t kLabels = 4096;
   // The prior's precision on the slope and on each intercept: about twenty
   // labels' worth each (a label tells the slope about its logit squared, some

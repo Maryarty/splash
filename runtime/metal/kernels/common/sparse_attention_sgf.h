@@ -21,10 +21,14 @@ static_assert(SplashSparsePartitionBlocks % kSparseSgfBlocks == 0,
               "a partition unit is whole register steps");
 
 template <typename CacheElement> struct SparseScratch {
+  // Pad INT8 row stride from 32 to 36 bytes to break 16-way TG SRAM bank
+  // conflicts during transpose while keeping SparseScratch<int8_t> at ~9.1 KiB
+  // (< 12 KiB so Apple7 retains 3-TG/core occupancy).
+  static constant constexpr uint kValueStride = is_same<CacheElement, int8_t>::value ? 36u : 32u;
   uint entries[kSparseSgfBlocks];
   SplashKvPage pages[kSparseSgfBlocks];
   uint places[kSparseSgfBlocks];
-  alignas(16) CacheElement values[SPLASH_KV_HEAD_DIMENSION * 32];
+  alignas(16) CacheElement values[SPLASH_KV_HEAD_DIMENSION * kValueStride];
 };
 
 // Copies the step's values, token-major in the cache, into the stage as
@@ -49,7 +53,7 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
     thread const CacheElement *element = reinterpret_cast<thread const CacheElement *>(&data);
 #pragma unroll
     for (uint e = 0; e < PerChunk; ++e)
-      scratch.values[(first + e) * 32 + token] = element[e];
+      scratch.values[(first + e) * SparseScratch<CacheElement>::kValueStride + token] = element[e];
   }
 }
 
@@ -69,7 +73,7 @@ __attribute__((always_inline)) inline void sparse_tile(
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint M = 8 * G;
-  constexpr uint N = 32;
+  constexpr uint ValueStride = SparseScratch<CacheElement>::kValueStride;
   constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
   constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
@@ -245,11 +249,16 @@ __attribute__((always_inline)) inline void sparse_tile(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup const CacheElement *value_row = scratch.values + fm * N + 4 * fn;
+    threadgroup const CacheElement *value_row = scratch.values + fm * ValueStride + 4 * fn;
 #pragma unroll
     for (uint d = 0; d < 32; ++d) {
       ValueRun<CacheElement> run;
-      run.load(value_row + d * 8 * N);
+      if constexpr (Quantized) {
+        threadgroup const uint *p = reinterpret_cast<threadgroup const uint *>(value_row + d * 8 * ValueStride);
+        run.words = uint2(p[0], p[1]);
+      } else {
+        run.load(value_row + d * 8 * ValueStride);
+      }
       mma(output[d], run.step(0), weights[0]);
       mma(output[d], run.step(1), weights[1]);
       mma(output[d], run.step(2), weights[2]);

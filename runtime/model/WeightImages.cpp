@@ -71,6 +71,11 @@ std::optional<std::filesystem::path> mmapWeightCacheDir() {
   return std::filesystem::path(raw);
 }
 
+bool mmapPinResidency() {
+  const char *env = std::getenv("SPLASH_MMAP_PIN");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 bool cacheFileMatchesSize(const std::filesystem::path &path, uint64_t expectedBytes) {
   struct stat st {};
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
@@ -89,6 +94,7 @@ std::shared_ptr<MmapMapping> mapCacheFile(const std::filesystem::path &path, uin
   void *addr = ::mmap(nullptr, static_cast<size_t>(expectedBytes), PROT_READ, MAP_PRIVATE, fd, 0);
   ::close(fd);
   if (addr == MAP_FAILED) return nullptr;
+  if (expectedBytes > 0) static_cast<void>(::madvise(addr, static_cast<size_t>(expectedBytes), MADV_WILLNEED));
   auto mapping = std::make_shared<MmapMapping>();
   mapping->addr = addr;
   mapping->bytes = expectedBytes;
@@ -181,7 +187,7 @@ WeightFile WeightImages::load(ImagePlan image) {
       metal::MetalBuffer buffer =
           backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component);
       void *addr = mapping->addr;
-      backend_->restoreWrappedMemory(buffer, addr, std::move(mapping), /*pinResidency=*/false);
+      backend_->restoreWrappedMemory(buffer, addr, std::move(mapping), mmapPinResidency());
       try {
         WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                         image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
@@ -204,7 +210,7 @@ WeightFile WeightImages::load(ImagePlan image) {
         metal::MetalBuffer buffer =
             backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component);
         void *addr = mapping->addr;
-        backend_->restoreWrappedMemory(buffer, addr, std::move(mapping), /*pinResidency=*/false);
+        backend_->restoreWrappedMemory(buffer, addr, std::move(mapping), mmapPinResidency());
         WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                         image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
                         std::move(image.planned), std::move(image.formats));
@@ -282,8 +288,7 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
       const metal::AllocationResult admitted = admit(image.buffer.sizeBytes(), [&] {
         if (auto mapping = mapCacheFile(image.cachePath, image.buffer.sizeBytes())) {
           void *addr = mapping->addr;
-          backend_->restoreWrappedMemory(image.buffer, addr, std::move(mapping),
-                                         /*pinResidency=*/false);
+          backend_->restoreWrappedMemory(image.buffer, addr, std::move(mapping), mmapPinResidency());
           mapped = true;
         } else {
           backend_->restoreMemory(image.buffer);

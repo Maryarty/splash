@@ -176,10 +176,10 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
   return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
-bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
+bool Qwen4ExpTarget::defersCombine(const PrefillStep &, uint32_t index) const {
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {

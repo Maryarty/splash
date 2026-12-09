@@ -11,7 +11,6 @@
 #include <exception>
 #include <limits>
 #include <mutex>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -101,6 +100,76 @@ private:
   size_t mask_ = 0;
 };
 
+// Open-addressed flat set of row ids (kNoSlot empty), using Fibonacci hashing
+// and backward-shift deletion so steady-state prefetch tracking allocates
+// nothing under prefetchMutex.
+class FlatIdSet final {
+public:
+  void reserve(size_t count) {
+    if (!count) return;
+    const size_t needed = std::bit_ceil(std::max<size_t>(2 * count, 2));
+    if (needed <= buckets_.size()) return;
+    std::vector<uint32_t> next(needed, kNoSlot);
+    const size_t nextMask = needed - 1;
+    const uint32_t nextShift = 64 - uint32_t(std::countr_zero(needed));
+    for (const uint32_t id : buckets_) {
+      if (id == kNoSlot) continue;
+      size_t b = size_t(hashBucket(id, nextShift));
+      while (next[b] != kNoSlot) b = (b + 1) & nextMask;
+      next[b] = id;
+    }
+    buckets_.swap(next);
+    mask_ = nextMask;
+    shift_ = nextShift;
+  }
+
+  [[nodiscard]] bool contains(uint32_t id) const noexcept {
+    if (buckets_.empty()) return false;
+    for (size_t b = size_t(hashBucket(id, shift_));; b = (b + 1) & mask_) {
+      const uint32_t entry = buckets_[b];
+      if (entry == kNoSlot) return false;
+      if (entry == id) return true;
+    }
+  }
+
+  void insert(uint32_t id) {
+    if (buckets_.empty() || (size_ + 1) * 2 > buckets_.size()) reserve(size_ + 1);
+    size_t b = size_t(hashBucket(id, shift_));
+    while (buckets_[b] != kNoSlot) {
+      if (buckets_[b] == id) return;
+      b = (b + 1) & mask_;
+    }
+    buckets_[b] = id;
+    ++size_;
+  }
+
+  void erase(uint32_t id) noexcept {
+    if (buckets_.empty()) return;
+    size_t hole = size_t(hashBucket(id, shift_));
+    while (buckets_[hole] != id) {
+      if (buckets_[hole] == kNoSlot) return;
+      hole = (hole + 1) & mask_;
+    }
+    for (size_t probe = (hole + 1) & mask_;; probe = (probe + 1) & mask_) {
+      const uint32_t entry = buckets_[probe];
+      if (entry == kNoSlot) break;
+      const size_t home = size_t(hashBucket(entry, shift_));
+      if (((probe - home) & mask_) >= ((probe - hole) & mask_)) {
+        buckets_[hole] = entry;
+        hole = probe;
+      }
+    }
+    buckets_[hole] = kNoSlot;
+    --size_;
+  }
+
+private:
+  std::vector<uint32_t> buckets_;
+  size_t size_ = 0;
+  size_t mask_ = 0;
+  uint32_t shift_ = 0;
+};
+
 } // namespace
 
 uint64_t SparseRowStore::cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcept {
@@ -170,7 +239,7 @@ struct SparseRowStore::Impl {
   DistinctIds prefetchDistinct;
   std::vector<std::shared_ptr<Prefetch>> prefetching;
   uint64_t prefetchingRows = 0;
-  std::unordered_set<uint32_t> prefetchingIds;
+  FlatIdSet prefetchingIds;
 
   // Failure.
   std::atomic<bool> poisoned{false};
@@ -205,6 +274,7 @@ struct SparseRowStore::Impl {
     previous = std::make_unique_for_overwrite<uint32_t[]>(capacity);
     next = std::make_unique_for_overwrite<uint32_t[]>(capacity);
     buckets = std::make_unique<uint32_t[]>(bucketCount);
+    if (options.prefetchRows) prefetchingIds.reserve(options.prefetchRows);
   }
 
   // Cache operations, under cacheMutex.
@@ -483,7 +553,8 @@ void SparseRowStore::prefetch(std::span<const uint32_t> ids) {
   if (prefetch->ids.empty()) return;
   prefetch->rows.resize(prefetch->ids.size() * s.table.rowBytes);
   s.prefetchingRows += prefetch->ids.size();
-  s.prefetchingIds.insert(prefetch->ids.begin(), prefetch->ids.end());
+  s.prefetchingIds.reserve(s.prefetchingRows);
+  for (const uint32_t id : prefetch->ids) s.prefetchingIds.insert(id);
   s.prefetching.push_back(prefetch);
   // The batch ends its prefetch, which the store holds until then.
   Impl::Prefetch *const reading = prefetch.get();

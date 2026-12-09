@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
@@ -76,12 +75,12 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
   if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
   // A mix binds its norm in the slots it does not use.
-  std::vector<metal::MetalBuffer> bindings{std::move(streams),
-                                           norm.buffer,
-                                           injects ? inject : norm.buffer,
-                                           std::move(normalized),
-                                           injects || combines ? weights : norm.buffer,
-                                           combines ? branch : norm.buffer};
+  metal::BufferList bindings{std::move(streams),
+                             norm.buffer,
+                             injects ? inject : norm.buffer,
+                             std::move(normalized),
+                             injects || combines ? weights : norm.buffer,
+                             combines ? branch : norm.buffer};
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each (staged on Apple7/8 at few enough rows), the rest one of
   // kThreads (kernels/shared/hyper_connection.metal).

@@ -358,9 +358,9 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   // once, still cost up to 4.8% of a decode cycle (40-core M3 Max). A
   // streamed grouping puts the tiles of experts the slot table marks absent
   // last (MoeTileCount) and copies the table into expertSlots.
-  std::vector<metal::MetalBuffer> grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
-                                           scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
-                                           scratch.expertSlots};
+  metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
+                             scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
+                             scratch.expertSlots};
   if (lanes) grouping.push_back(buffers.laneRows);
   graph.add(routingKernel(lanes ? "moe_group_routes_verified" : "moe_group_routes", shape,
                           &CompiledMoeRouting::slicesSuffix),
@@ -445,9 +445,13 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
               {rows, 1, 1}, {width, 1, 1});
     return;
   }
-  std::vector<metal::MetalBuffer> bindings{scores};
-  if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
-  bindings.insert(bindings.end(), {selected, routingWeights});
+  metal::BufferList bindings{scores};
+  if (shape.sharedGate) {
+    bindings.push_back(input);
+    bindings.push_back(sharedScalarGate.plane0);
+  }
+  bindings.push_back(selected);
+  bindings.push_back(routingWeights);
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
 }
 

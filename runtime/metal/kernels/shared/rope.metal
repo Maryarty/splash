@@ -1,12 +1,32 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/target_rope.h"
 
-// Apple7/8 capture and restore use the same precise trigonometry.
+// Single-call sincos helper for both precise (Apple7/8 long-context) and
+// standard paths, avoiding redundant range reduction from separate cos()+sin().
+template <bool Precise>
+static inline float2 rope_sincos_scaled(float angle, float scale) {
+  float c;
+  if constexpr (Precise) {
+    const float s = precise::sincos(angle, c);
+    return float2(c, s) * scale;
+  } else {
+    const float s = sincos(angle, c);
+    return float2(c, s) * scale;
+  }
+}
+
+template <bool Precise>
 static inline void draft_rope(float angle, device float *cosine, device float *sine) {
   float c;
-  const float s = precise::sincos(angle, c);
-  *cosine = c;
-  *sine = s;
+  if constexpr (Precise) {
+    const float s = precise::sincos(angle, c);
+    *cosine = c;
+    *sine = s;
+  } else {
+    const float s = sincos(angle, c);
+    *cosine = c;
+    *sine = s;
+  }
 }
 
 // Target rows carry (t, h, w) positions; text rows repeat one position.
@@ -31,11 +51,10 @@ static inline void draft_rope(float angle, device float *cosine, device float *s
     for (uint element = index; element < target_elements;                                   \
          element += grid_size) {                                                            \
       const uint row = element / TargetPairs;                                               \
-      device const uint *position = target_positions + row * 3;                             \
-      const float2 rope = target_rope_pair<Precise>(                                        \
-          uint3(position[0], position[1], position[2]),                                     \
-          target_inverse_frequencies, element % TargetPairs,                                \
-          params.target_scale);                                                             \
+      const uint pair = element % TargetPairs;                                              \
+      const float angle = float(target_positions[row * 3u + (pair % 3u)]) *                 \
+                          target_inverse_frequencies[pair];                                 \
+      const float2 rope = rope_sincos_scaled<Precise>(angle, params.target_scale);          \
       target_cosine[element] = rope.x;                                                      \
       target_sine[element] = rope.y;                                                        \
     }                                                                                       \
@@ -45,12 +64,7 @@ static inline void draft_rope(float angle, device float *cosine, device float *s
       const uint row = element / SPLASH_DRAFT_ROPE_PAIRS;                                   \
       const uint dim = element % SPLASH_DRAFT_ROPE_PAIRS;                                   \
       const float angle = float(draft_positions[row]) * draft_inverse_frequencies[dim];     \
-      if constexpr (Precise) {                                                              \
-        draft_rope(angle, draft_cosine + element, draft_sine + element);                    \
-      } else {                                                                              \
-        draft_cosine[element] = cos(angle);                                                 \
-        draft_sine[element] = sin(angle);                                                   \
-      }                                                                                     \
+      draft_rope<Precise>(angle, draft_cosine + element, draft_sine + element);             \
     }                                                                                       \
   }
 ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS, false)
@@ -83,9 +97,9 @@ ROPE_BUILD_TABLES(rope_build_tables_p64_precise, 64u, true)
     if (row >= rows.rows || ulong(rows.first) + rows.rows > params.rows)                    \
       return;                                                                               \
     const uint packed = rows.first + row;                                                   \
-    const float2 rope = target_rope_pair<Precise>(                                          \
-        uint3(params.anchors[lane] + tree[packed].depth),                                   \
-        target_inverse_frequencies, pair, params.target_scale);                             \
+    const float angle = float(params.anchors[lane] + tree[packed].depth) *                  \
+                        target_inverse_frequencies[pair];                                   \
+    const float2 rope = rope_sincos_scaled<Precise>(angle, params.target_scale);            \
     target_cosine[ulong(packed) * TargetPairs + pair] = rope.x;                             \
     target_sine[ulong(packed) * TargetPairs + pair] = rope.y;                               \
   }
@@ -110,12 +124,7 @@ ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64_precise, 64u, true)
       const uint dim = element % SPLASH_DRAFT_ROPE_PAIRS;                                   \
       const float angle = float(params.start_position + row) *                              \
                           draft_inverse_frequencies[dim];                                   \
-      if constexpr (Precise) {                                                              \
-        draft_rope(angle, draft_cosine + element, draft_sine + element);                    \
-      } else {                                                                              \
-        draft_cosine[element] = cos(angle);                                                 \
-        draft_sine[element] = sin(angle);                                                   \
-      }                                                                                     \
+      draft_rope<Precise>(angle, draft_cosine + element, draft_sine + element);             \
     }                                                                                       \
   }
 ROPE_BUILD_DRAFT_RANGE_TABLES(rope_build_draft_range_tables, false)

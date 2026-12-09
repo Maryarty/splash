@@ -100,9 +100,18 @@ struct MoeColumnRows {
 __attribute__((noinline)) void moe_gate_up_column(MoeColumnRows x, uint rows, uint K, MoeGgufSegment s, uint column,
                                                   uint g_begin, uint g_end, threadgroup half2 *table,
                                                   thread float (&sums)[GGUF_COLUMN_ROWS]) {
+  static_assert(GGUF_COLUMN_ROWS == 2, "column tile holds one or two rows");
   moe_formats<4>()(s.format, [&](auto f) {
-    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>([&](uint r) { return x.row[r]; }, rows, K, s.w0, s.w1, s.meta,
-                                                   column, g_begin, g_end, table, sums);
+    if (rows == 2) {
+      column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>([&](uint r) { return x.row[r]; }, 2, K, s.w0, s.w1, s.meta,
+                                                     column, g_begin, g_end, table, sums);
+    } else {
+      float one[1] = {0.0f};
+      if (rows > 0)
+        column_dot<decltype(f), 1>(x.row[0], 1, K, s.w0, s.w1, s.meta, column, g_begin, g_end, table, one);
+      sums[0] = one[0];
+      sums[1] = 0.0f;
+    }
   });
 }
 // A gate/up simdgroup's staged tile of R rows in format F over steps [step_begin, step_end) of K
@@ -153,26 +162,37 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  const uint thread_index = simd_group * 32 + simd_lane;
   const bool up = simd_group % 2 == 1;
   const uint partition = simd_group / 2;
-  const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.gate_routed_format, p.gate_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
-  const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.up_routed_format, p.up_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
-  const uint thread_index = simd_group * 32 + simd_lane;
+  MoeGgufSegment s;
   bool tables = false;
-  moe_formats<4>()(gs.format, [&](auto f) {
-    tables |= quant_pair_entries<decltype(f)>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
-  });
-  if constexpr (Tables == 2)
+  if constexpr (Tables == 1) {
+    // Gate and up share their routed and shared formats: each simdgroup resolves its own segment alone.
+    s = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+                                 p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                 p.floor_slots, p.chunk_slots, up ? 1 : 0,
+                                 up ? usw0 : gsw0, up ? usw1 : gsw1, up ? usmeta : gsmeta);
+    moe_formats<4>()(s.format, [&](auto f) {
+      tables |= quant_pair_entries<decltype(f)>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
+    });
+  } else {
+    const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                       p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                                       p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+    const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                       p.up_routed_format, p.up_shared_format, slots, chunks,
+                                                       p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+    moe_formats<4>()(gs.format, [&](auto f) {
+      tables |= quant_pair_entries<decltype(f)>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
+    });
     moe_formats<4>()(us.format, [&](auto f) {
       tables |= quant_pair_entries<decltype(f)>(tl + kQuantPairTableEntries, thread_index,
                                                 Partitions * GGUF_STAGED_THREADS);
     });
+    s = up ? us : gs;
+  }
   if (tables) threadgroup_barrier(mem_flags::mem_threadgroup);
-  const MoeGgufSegment s = up ? us : gs;
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0);
   threadgroup half2 *table = tl + (Tables == 2 && up ? kQuantPairTableEntries : 0);
   const uint K = p.input_size, N = p.output_size;
@@ -185,21 +205,19 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   const ulong out = ulong(tile.first_row) * N;
   const uint origin = group.x * GGUF_STAGED_COLUMNS;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
-  threadgroup bfloat *gate =
-      reinterpret_cast<threadgroup bfloat *>(stage + (Partitions > 1 ? kStagedSimdgroupStage / 2 : 0));
-  // The tile's live rows, live row `row` at sum row at(row): the gate's sums times its scale parked as bf16, then
-  // the up's activation written.
-  const auto finish = [&](uint rows, auto sum, auto at) {
-    if (partition == 0 && !up)
-      for (uint row = 0; row < rows; ++row)
-        gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane] = bfloat(sum(at(row)) * scale);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (partition == 0 && up)
-      for (uint row = 0; row < rows; ++row)
-        output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
-            float(bfloat(sum(at(row)) * scale)), float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+  threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
+  // Multi-partition finish: after one barrier, all 2 * Partitions simdgroups reduce both gate and up partitions in
+  // registers and store strided rows without a second barrier or a gate threadgroup round-trip.
+  const auto finish_partitions = [&](uint rows, auto at) {
+    const float gate_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+    const float up_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+    for (uint row = simd_group; row < rows; row += 2 * Partitions) {
+      const uint r = at(row);
+      const float g = float(bfloat(moe_partition_total<Partitions>(stage, 0, r, simd_lane) * gate_scale));
+      const float u = float(bfloat(moe_partition_total<Partitions>(stage, 1, r, simd_lane) * up_scale));
+      output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(u, g));
+    }
   };
-  const auto parked = [&](uint row) { return moe_partition_total<Partitions>(stage, up ? 1 : 0, row, simd_lane); };
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
     MoeColumnRows x;
     for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row)
@@ -210,15 +228,22 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
       for (uint row = 0; row < tile.rows; ++row)
         reinterpret_cast<threadgroup float *>(my)[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      finish(tile.rows, parked, [](uint row) { return row; });
+      finish_partitions(tile.rows, [](uint row) { return row; });
     } else {
-      finish(tile.rows, [&](uint row) { return sums[row]; }, [](uint row) { return row; });
+      if (!up)
+        for (uint row = 0; row < tile.rows; ++row)
+          gate[row * GGUF_STAGED_COLUMNS + simd_lane] = bfloat(sums[row] * scale);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (up)
+        for (uint row = 0; row < tile.rows; ++row)
+          output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
+              float(bfloat(sums[row] * scale)), float(gate[row * GGUF_STAGED_COLUMNS + simd_lane])));
     }
     return;
   }
   // The staged tile's matmul runs the tile's grouped rows, or a narrow step's input rows, all of them in one 8- or
-  // 16-row matmul, of which the up simdgroup stores its routes' rows: a row's sums are the same bits on every tile's
-  // matmul (moe_live_rows).
+  // 16-row matmul, of which both simdgroups store its routes' rows in parallel: a row's sums are the same bits on
+  // every tile's matmul (moe_live_rows).
   device bfloat *x = input + (p.input_rows ? 0 : ulong(tile.first_row) * K);
   const auto at = [&](uint row) { return p.input_rows ? input_row(row) : row; };
   const auto run = [&](auto rows) {
@@ -231,16 +256,19 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
     });
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Partitions > 1) {
-      static_assert(R * GGUF_STAGED_COLUMNS * (sizeof(float) + sizeof(bfloat)) <= kStagedSimdgroupStage * sizeof(half),
-                    "a partition's sums and the gate fit a stage");
-      finish(tile.rows, parked, at);
-    } else if (up) {
-      // Each simdgroup parked bf16 of its sums times its scale in its stage: the gate's is `gate`.
-      threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
-      for (uint row = 0; row < tile.rows; ++row)
+      static_assert(R * GGUF_STAGED_COLUMNS * sizeof(float) <= kStagedSimdgroupStage * sizeof(half),
+                    "a partition's sums fit its stage");
+      finish_partitions(tile.rows, at);
+    } else {
+      // Each simdgroup parked bf16 of its sums times its scale in its stage: both simdgroups split the activation and
+      // store across the tile's live rows.
+      threadgroup bfloat *up_stage = reinterpret_cast<threadgroup bfloat *>(stage + kStagedSimdgroupStage);
+      for (uint row = simd_group; row < tile.rows; row += 2) {
+        const uint r = at(row);
         output[out + ulong(row) * N + origin + simd_lane] = bfloat(Activation::value(
-            float(park[at(row) * GGUF_STAGED_COLUMNS + simd_lane]),
-            float(gate[at(row) * GGUF_STAGED_COLUMNS + simd_lane])));
+            float(up_stage[r * GGUF_STAGED_COLUMNS + simd_lane]),
+            float(gate[r * GGUF_STAGED_COLUMNS + simd_lane])));
+      }
     }
   };
   if (p.input_rows)

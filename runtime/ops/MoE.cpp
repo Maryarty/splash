@@ -390,9 +390,12 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addInt8Experts(graph, buffers, weights, plan);
   } else {
     const MoeShape shape = plan.shape();
+    const uint32_t gateFmt = weights.gate.routed.formatId;
     const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
-                        shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
-                        weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
+                        plan.configuration().gateUpPartitions == 1 &&
+                        shape.gateSoftcap == 4 && shape.upSoftcap == 25 && !shape.sharedSlices &&
+                        shape.routesPerToken() == 8 && gateFmt == weights.up.routed.formatId &&
+                        gateFmt != GGUF_FMT_Q20 && moe_mma_column_format(gateFmt, 8);
     if (!direct) addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
   }

@@ -176,6 +176,8 @@ __attribute__((always_inline)) inline void tile(
                 "fragment maps assume Page32 and D of 256 or 128");
   static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && 8 % Rows == 0 && M % 8 == 0,
                 "one simdgroup per eight fused rows of an eight-row tile or one of its parts");
+  static_assert((M / 8) * 32 * (D / 8) * sizeof(uint) <= 32768,
+                "query_stage must fit in 32 KiB threadgroup memory");
   const uint visible = committed_tokens + active_rows;
   const uint pages = splash_attention_pages(visible);
   const bool in_tree = tree.rows != nullptr;
@@ -239,49 +241,59 @@ __attribute__((always_inline)) inline void tile(
   const uint scale_base = page_token(fm, 0);
   const SplashKvAddressing<KVHeads, D, CacheElement> addressing(kv, kv_head);
 
+  // Double-buffered register pipeline: prefetch the first page's tensors and
+  // scales before the loop, then overlap next-page metadata/scales with PV MMA
+  // and ping-pong KeyRun/ValueRun loads with QK/PV MMA.
+  SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page_begin]);
+  float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  if constexpr (Quantized) {
+    device const float *key_scales = tensors.key_scales + scale_base;
+    device const float *value_scales = tensors.value_scales + scale_base;
+    const float2 k01 = *reinterpret_cast<device const float2 *>(key_scales);
+    const float2 k45 = *reinterpret_cast<device const float2 *>(key_scales + 4);
+    const float2 v01 = *reinterpret_cast<device const float2 *>(value_scales);
+    const float2 v45 = *reinterpret_cast<device const float2 *>(value_scales + 4);
+    key_scale[0] = k01.x, key_scale[1] = k01.y, key_scale[2] = k45.x, key_scale[3] = k45.y;
+    value_scale[0] = v01.x, value_scale[1] = v01.y, value_scale[2] = v45.x,
+    value_scale[3] = v45.y;
+  }
+
   for (uint page = page_begin; page < page_end; ++page) {
-    const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page]);
     device const CacheElement *keys = tensors.keys;
     device const CacheElement *values = tensors.values;
-    float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    if constexpr (Quantized) {
-      device const float *key_scales = tensors.key_scales + scale_base;
-      device const float *value_scales = tensors.value_scales + scale_base;
-      const float2 k01 = *reinterpret_cast<device const float2 *>(key_scales);
-      const float2 k45 = *reinterpret_cast<device const float2 *>(key_scales + 4);
-      const float2 v01 = *reinterpret_cast<device const float2 *>(value_scales);
-      const float2 v45 = *reinterpret_cast<device const float2 *>(value_scales + 4);
-      key_scale[0] = k01.x, key_scale[1] = k01.y, key_scale[2] = k45.x, key_scale[3] = k45.y;
-      value_scale[0] = v01.x, value_scale[1] = v01.y, value_scale[2] = v45.x,
-      value_scale[3] = v45.y;
-    }
 
     // S^T tile s: tokens page_token(fm, s) x rows (row, row + 1), each tile
-    // summing its (b, t) steps in order.
+    // summing its (b, t) steps in order, ping-ponging KeyRun loads with MMA.
     float2 scores[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s)
       scores[s] = float2(0.0f);
+    constexpr uint kKeyRuns = (D / 64) * 4;
+    KeyRun<CacheElement> key_runs[2];
+    key_runs[0].load(keys + page_token(fm, 0) * D + 8 * fn);
 #pragma unroll
-    for (uint b = 0; b < D / 64; ++b)
-#pragma unroll
-      for (uint s = 0; s < 4; ++s) {
-        KeyRun<CacheElement> run;
-        run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
-#pragma unroll
-        for (uint t = 0; t < 8; ++t) {
-          if constexpr (Quantized)
-            mma(scores[s], run.step(t), as_type<half2>(queries[(b * 8 + t) * 32 + lane]));
-          else
-            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
-        }
+    for (uint idx = 0; idx < kKeyRuns; ++idx) {
+      const uint b = idx >> 2, s = idx & 3;
+      const uint kcur = idx & 1, knxt = kcur ^ 1;
+      if (idx + 1 < kKeyRuns) {
+        const uint nb = (idx + 1) >> 2, ns = (idx + 1) & 3;
+        key_runs[knxt].load(keys + page_token(fm, ns) * D + 64 * nb + 8 * fn);
       }
+#pragma unroll
+      for (uint t = 0; t < 8; ++t) {
+        if constexpr (Quantized)
+          mma(scores[s], key_runs[kcur].step(t), as_type<half2>(queries[(b * 8 + t) * 32 + lane]));
+        else
+          mma(scores[s], key_runs[kcur].step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+      }
+    }
 
-    // Online softmax, as splash_attention_page_softmax: key scale, then
-    // 1/sqrt(D); masked tokens never contribute, whatever their cache holds.
+    // Online softmax in base-2 (fast::exp2 = 1 hw instruction on Apple7),
+    // converting row_max back to base-e via kLn2 when writing statistics.
     // 1/sqrt(D): 0.0625 = 2^-4 (D of 256); 0.08838834764831845 = 2^-3.5 (128).
-    constexpr float kScoreScale = D == 256 ? 0.0625f : 0.08838834764831845f;
+    constexpr float kScoreScaleLog2E =
+        (D == 256 ? 0.0625f : 0.08838834764831845f) * 1.4426950408889634f;
     const uint token_start = page * N;
     bool2 seen[4];
 #pragma unroll
@@ -296,7 +308,7 @@ __attribute__((always_inline)) inline void tile(
       float2 score = scores[s];
       if constexpr (Quantized)
         score *= key_scale[s];
-      score *= kScoreScale;
+      score *= kScoreScaleLog2E;
       scores[s] = float2(seen[s].x ? score.x : -INFINITY, seen[s].y ? score.y : -INFINITY);
       local_max = max(local_max, scores[s]);
     }
@@ -309,8 +321,8 @@ __attribute__((always_inline)) inline void tile(
     float2 local_sum(0.0f);
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
-      probability[s] = float2(seen[s].x ? fast::exp(scores[s].x - next_max.x) : 0.0f,
-                              seen[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+      probability[s] = float2(seen[s].x ? fast::exp2(scores[s].x - next_max.x) : 0.0f,
+                              seen[s].y ? fast::exp2(scores[s].y - next_max.y) : 0.0f);
       local_sum += probability[s];
     }
     local_sum += simd_shuffle_xor(local_sum, 2);
@@ -318,9 +330,9 @@ __attribute__((always_inline)) inline void tile(
     local_sum += simd_shuffle_xor(local_sum, 16);
     const float2 scale(
         next_max.x == -INFINITY || next_max.x == row_max.x
-            ? 1.0f : fast::exp(row_max.x - next_max.x),
+            ? 1.0f : fast::exp2(row_max.x - next_max.x),
         next_max.y == -INFINITY || next_max.y == row_max.y
-            ? 1.0f : fast::exp(row_max.y - next_max.y));
+            ? 1.0f : fast::exp2(row_max.y - next_max.y));
     row_sum = row_sum * scale + local_sum;
     row_max = next_max;
     if (simd_any(scale.x != 1.0f || scale.y != 1.0f)) {
@@ -343,19 +355,40 @@ __attribute__((always_inline)) inline void tile(
       }
     }
 
+    // Overlap next page's page-table lookup and scale loads with this page's PV
+    // MMA (key_scale and value_scale for the current page are no longer live).
+    if (page + 1 < page_end) {
+      tensors = addressing.page(page_table[page + 1]);
+      if constexpr (Quantized) {
+        device const float *key_scales = tensors.key_scales + scale_base;
+        device const float *value_scales = tensors.value_scales + scale_base;
+        const float2 k01 = *reinterpret_cast<device const float2 *>(key_scales);
+        const float2 k45 = *reinterpret_cast<device const float2 *>(key_scales + 4);
+        const float2 v01 = *reinterpret_cast<device const float2 *>(value_scales);
+        const float2 v45 = *reinterpret_cast<device const float2 *>(value_scales + 4);
+        key_scale[0] = k01.x, key_scale[1] = k01.y, key_scale[2] = k45.x, key_scale[3] = k45.y;
+        value_scale[0] = v01.x, value_scale[1] = v01.y, value_scale[2] = v45.x,
+        value_scale[3] = v45.y;
+      }
+    }
+
     // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T, each output tile
-    // summing its four token steps in order. The steps are spelled out: as a
-    // nested loop inside the unrolled dimension loop, the compiler leaves the
-    // step index dynamic, which costs up to 10% in verify and 20% in BF16.
+    // summing its four token steps in order, ping-ponging ValueRun loads with
+    // MMA. The steps are spelled out: as a nested loop inside the unrolled
+    // dimension loop, the compiler leaves the step index dynamic, which costs
+    // up to 10% in verify and 20% in BF16.
     device const CacheElement *value_row = values + fm * N + 4 * fn;
+    ValueRun<CacheElement> val_runs[2];
+    val_runs[0].load(value_row);
 #pragma unroll
     for (uint d = 0; d < D / 8; ++d) {
-      ValueRun<CacheElement> run;
-      run.load(value_row + d * 8 * N);
-      mma(output[d], run.step(0), weights[0]);
-      mma(output[d], run.step(1), weights[1]);
-      mma(output[d], run.step(2), weights[2]);
-      mma(output[d], run.step(3), weights[3]);
+      const uint vcur = d & 1, vnxt = vcur ^ 1;
+      if (d + 1 < D / 8)
+        val_runs[vnxt].load(value_row + (d + 1) * 8 * N);
+      mma(output[d], val_runs[vcur].step(0), weights[0]);
+      mma(output[d], val_runs[vcur].step(1), weights[1]);
+      mma(output[d], val_runs[vcur].step(2), weights[2]);
+      mma(output[d], val_runs[vcur].step(3), weights[3]);
     }
   }
 
@@ -366,10 +399,11 @@ __attribute__((always_inline)) inline void tile(
     target[(row + 1) * D + 8 * d + fm] = output[d].y;
   }
   if (fm == 0) {
+    constexpr float kLn2 = 0.6931471805599453f;
     device float *stat = statistics + (slot * M + row) * 2;
-    stat[0] = row_max.x;
+    stat[0] = row_max.x * kLn2;
     stat[1] = row_sum.x;
-    stat[2] = row_max.y;
+    stat[2] = row_max.y * kLn2;
     stat[3] = row_sum.y;
   }
 }

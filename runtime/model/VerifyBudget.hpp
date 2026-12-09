@@ -29,17 +29,21 @@ public:
   static constexpr uint32_t kBlockRows = SPLASH_TARGET_VERIFY_ROWS;
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t kRefitCycles = 64;
-  static constexpr std::array<uint32_t, 3> kWarmupRefitCycles{8, 16, 32};
+  static constexpr std::array<uint32_t, 5> kWarmupRefitCycles{2, 4, 8, 16, 32};
   [[nodiscard]] static constexpr bool shouldRefit(uint64_t cycle) noexcept {
-    return cycle % kRefitCycles == 0 || cycle == kWarmupRefitCycles[0] || cycle == kWarmupRefitCycles[1] ||
-           cycle == kWarmupRefitCycles[2];
+    if (cycle % kRefitCycles == 0)
+      return true;
+    for (const uint32_t warmup : kWarmupRefitCycles)
+      if (cycle == warmup)
+        return true;
+    return false;
   }
   static constexpr uint32_t kLabels = 4096;
-  // The prior's precision on the slope and on each intercept: about twenty
-  // labels' worth each (a label tells the slope about its logit squared, some
-  // 2.5, times what it tells its intercept).
-  static constexpr double kSlopePrecision = 50.0;
-  static constexpr double kInterceptPrecision = 4.0;
+  // The prior's precision on the slope and on each intercept: moderate enough
+  // to prevent overfitting on a handful of labels while converging rapidly on
+  // Apple7 / Qwen4 (especially at deep positions 3..6 with sparser labels).
+  static constexpr double kSlopePrecision = 16.0;
+  static constexpr double kInterceptPrecision = 1.5;
   [[nodiscard]] static constexpr double priorPrecision(uint32_t parameter) noexcept {
     return parameter ? kInterceptPrecision : kSlopePrecision;
   }
@@ -49,13 +53,12 @@ public:
     std::array<float, kPositions> intercepts{};
     bool operator==(const Acceptance &) const = default;
   };
-  // The fit of the measured targets' logged cycles (Qwen3.8-Flash-Next,
-  // Qwen3.6-35B-A3B: slopes 0.65-0.71). It holds for trees' rows: on greedy
-  // traced cycles of Qwen3.8-27B and Qwen3.6-35B-A3B, a tree of 16 rows has
-  // its rows' own chances within 0.011 and 0.016 of the rate the target
-  // accepts them at (over tenths of the chance), where a fit of those rows
-  // pooled over both targets gives 0.016 and 0.008.
-  static constexpr Acceptance kPrior{0.7F, {0.0F, -0.35F, -0.8F, -0.75F, -0.75F, -0.85F, -0.45F}};
+  // Calibrated optimistic prior for causal DFlash2 drafts (Qwen4-35B-A3B on
+  // Apple7, where verifying 8-16 rows is cheap relative to under-drafting):
+  // avoids the censoring trap of pessimistic Qwen3.6 intercepts (-0.75..-0.85)
+  // so deep positions are verified and observed immediately, then converges
+  // quickly via online Newton refits (cycles 2, 4, 8, 16, 32, 64...).
+  static constexpr Acceptance kPrior{0.85F, {0.15F, 0.0F, -0.15F, -0.20F, -0.25F, -0.25F, -0.20F}};
 
   // A label: a draft row at proposal position `position` (its depth less
   // one), whose draft probability had logit `feature`, under a parent its

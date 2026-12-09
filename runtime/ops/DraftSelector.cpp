@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace splash::ops {
@@ -17,6 +20,68 @@ constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 // simdgroup task; eight simdgroups balance the seven-group B1 dispatch
 // against the 28 groups of B4 (wider groups speed up B1 and slow down B4).
 constexpr uint32_t kEdgeThreads = 256;
+
+// Optional tree branching cap via SPLASH_DRAFT_TREE:
+//   unset/empty -> 0 (preserve caller's children, default SPLASH_TREE_CHILDREN=4)
+//   "0"|"chain" -> 1 (linear chain, no branching)
+//   "1"         -> 2 (2-branch speculative tree: top-2 candidates per node)
+//   "2".."4"    -> explicit branch cap clamped to [1, SPLASH_TREE_CHILDREN]
+uint32_t draftTreeChildrenCap() {
+  static const uint32_t cap = []() -> uint32_t {
+    const char *env = std::getenv("SPLASH_DRAFT_TREE");
+    if (!env || env[0] == '\0')
+      return 0;
+    uint32_t value = 0;
+    if (std::strcmp(env, "chain") == 0 || std::strcmp(env, "0") == 0) {
+      value = 1;
+    } else if (std::strcmp(env, "1") == 0) {
+      value = 2;
+    } else {
+      char *end = nullptr;
+      const long parsed = std::strtol(env, &end, 10);
+      if (end != env && *end == '\0' && parsed >= 1)
+        value = std::clamp<uint32_t>(static_cast<uint32_t>(parsed), 1u, SPLASH_TREE_CHILDREN);
+    }
+    if (value)
+      std::fprintf(stderr, "SPLASH_DRAFT_TREE: capping draft tree branching to %u children/node\n", value);
+    return value;
+  }();
+  return cap;
+}
+
+// Optional max draft depth cap via SPLASH_DRAFT_MAX_DEPTH (1..15).
+uint32_t draftMaxDepthCap() {
+  static const uint32_t cap = []() -> uint32_t {
+    const char *env = std::getenv("SPLASH_DRAFT_MAX_DEPTH");
+    if (!env || env[0] == '\0')
+      return 0;
+    char *end = nullptr;
+    const long parsed = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || parsed < 1)
+      return 0;
+    const uint32_t value = std::clamp<uint32_t>(static_cast<uint32_t>(parsed), 1u, SPLASH_TARGET_VERIFY_ROWS - 1u);
+    std::fprintf(stderr, "SPLASH_DRAFT_MAX_DEPTH: capping draft tree depth to %u\n", value);
+    return value;
+  }();
+  return cap;
+}
+
+// Optional confidence floor via SPLASH_DRAFT_FLOOR (in (0, 1)): prunes verify
+// rows whose cumulative acceptance estimate falls below the floor on-device.
+float draftVerifyFloor() {
+  static const float envFloor = []() -> float {
+    const char *env = std::getenv("SPLASH_DRAFT_FLOOR");
+    if (!env || env[0] == '\0')
+      return 0.0F;
+    char *end = nullptr;
+    const float parsed = std::strtof(env, &end);
+    if (end == env || *end != '\0' || !std::isfinite(parsed) || !(parsed > 0.0F) || !(parsed < 1.0F))
+      return 0.0F;
+    std::fprintf(stderr, "SPLASH_DRAFT_FLOOR: setting minimum verify confidence floor to %.3f\n", parsed);
+    return parsed;
+  }();
+  return envFloor;
+}
 
 } // namespace
 
@@ -92,6 +157,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   tree.lanes = count;
   tree.softcap = softcap;
   std::ranges::copy(stopTokens_.ids, tree.stop_tokens);
+  const uint32_t childrenCap = draftTreeChildrenCap();
+  const uint32_t maxDepthCap = draftMaxDepthCap();
   for (uint32_t lane = 0; lane < count; ++lane) {
     const DraftTreeLane &l = lanes[lane];
     // A tree's rows hold its anchor and every row's path below it, a verify
@@ -105,9 +172,9 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
       throw std::invalid_argument("invalid draft tree temperature");
     params.anchor[lane] = tree.anchor[lane] = l.anchor;
-    tree.depth[lane] = l.depth;
-    tree.chain[lane] = l.chain;
-    tree.children[lane] = l.children;
+    tree.depth[lane] = (l.children > 0 && maxDepthCap > 0) ? std::min(l.depth, maxDepthCap) : l.depth;
+    tree.chain[lane] = std::min(l.chain, tree.depth[lane]);
+    tree.children[lane] = (l.children > 0 && childrenCap > 0) ? std::min(l.children, childrenCap) : l.children;
     tree.slope[lane] = l.calibration.slope;
     std::ranges::copy(l.calibration.intercepts, tree.intercept[lane]);
     tree.temperature[lane] = l.temperature;
@@ -164,7 +231,8 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   requireStepRows(step);
   if (!(floor >= 0.0F && std::isfinite(floor)))
     throw std::invalid_argument("invalid verify rows floor");
-  const VerifyRowsParams params{.lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = floor};
+  const float effectiveFloor = std::max(floor, draftVerifyFloor());
+  const VerifyRowsParams params{.lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = effectiveFloor};
   // It reads each lane's tree and writes the step's rows.
   const uint64_t treeRows = uint64_t{step.lanes} * SPLASH_TARGET_VERIFY_ROWS;
   requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");

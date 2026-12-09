@@ -141,6 +141,13 @@ constexpr inline bool moe_mma_split_format(uint32_t format, uint32_t tile_rows) 
 // groupings route every row. Only a streamed grouping, of a step whose passes
 // run around its load, reads the MoE block's slot table (MoeTileCount) and
 // copies it for the passes beside the load.
+// A verified grouping's optional `expert_cap` (non-zero when enabled via
+// SPLASH_MOE_EXPERT_CAP) limits the number of unique routed experts executed
+// per layer across the verify batch (MoE-Spec): each active lane's anchor row
+// (`lane_rows[l].first`) and all shared slices are kept unconditionally, and
+// remaining routed experts are ranked by total routing weight across
+// non-anchor active rows; dropped routes get route row ~0u and are skipped by
+// combine.
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;
@@ -150,10 +157,11 @@ struct MoeGroupParams {
   uint32_t down_columns;
   uint32_t streamed;
   uint32_t lanes;
+  uint32_t expert_cap;
 };
 
-static_assert(sizeof(MoeGroupParams) == 32,
-              "MoE grouping parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 36,
+              "MoE grouping parameters are 36 bytes on both sides");
 
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows

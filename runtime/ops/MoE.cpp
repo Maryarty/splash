@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -259,6 +261,25 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
 
 namespace {
 
+// Optional verification-time per-layer unique routed expert cap (MoE-Spec) via
+// SPLASH_MOE_EXPERT_CAP (integer >= 8, 0 = disabled). Each active lane's anchor
+// row and all shared slices are always kept unconditionally.
+uint32_t moeExpertCap() {
+  static const uint32_t cap = []() -> uint32_t {
+    const char *env = std::getenv("SPLASH_MOE_EXPERT_CAP");
+    if (!env || env[0] == '\0')
+      return 0;
+    char *end = nullptr;
+    const long parsed = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || parsed <= 0)
+      return 0;
+    const uint32_t value = std::max<uint32_t>(static_cast<uint32_t>(parsed), 8u);
+    std::fprintf(stderr, "SPLASH_MOE_EXPERT_CAP: capping verify routed experts per layer to %u\n", value);
+    return value;
+  }();
+  return cap;
+}
+
 // A step's grouping into tiles, which its expert passes read: the gate/up
 // pass's column tiles are its staged columns. A streamed block's grouping is
 // that of a step whose passes run around its load (MoE::add).
@@ -280,6 +301,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
           shape.expertIntermediateSize / GGUF_STAGED_COLUMNS * (split ? MOE_MMA_SPLIT : 1),
           shape.hiddenSize / GGUF_TILE_COLUMNS,
           weights.stream != nullptr,
+          0,
           0};
 }
 
@@ -381,6 +403,11 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   group.lanes = lanes;
+  if (lanes && rows > 1) {
+    const uint32_t cap = moeExpertCap();
+    if (cap > 0 && cap < shape.experts)
+      group.expert_cap = std::max(cap, shape.expertsPerToken);
+  }
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().ggufRouterTile);
@@ -393,7 +420,10 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
                              scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
                              scratch.expertSlots};
-  if (lanes) grouping.push_back(buffers.laneRows);
+  if (lanes) {
+    grouping.push_back(buffers.laneRows);
+    grouping.push_back(scratch.routingWeights);
+  }
   graph.add(routingKernel(lanes ? "moe_group_routes_verified" : "moe_group_routes", shape,
                           &CompiledMoeRouting::slicesSuffix),
             std::move(grouping), group, {1, 1, 1}, {shape.routerWidth(), 1, 1});
